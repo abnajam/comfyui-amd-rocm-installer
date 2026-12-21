@@ -1,6 +1,49 @@
 @echo off
 setlocal EnableDelayedExpansion
-title ComfyUI + Python 3.12 Embeddable + AMD ROCm (gfx1031) + JamePeng Vulkan
+title ComfyUI + Python 3.12 Embeddable + AMD ROCm + JamePeng Vulkan
+
+:: ============================================================================
+:: GPU SELECTION MENU
+:: ============================================================================
+:SELECT_GPU
+cls
+echo ============================================================================
+echo  Select Your AMD Radeon GPU
+echo ============================================================================
+echo.
+echo   [1] Radeon RX 6600 / RX 6600 XT / RX 6650 XT / RX 6700 (10GB)
+echo   [2] Radeon RX 6700 XT / RX 6750 XT / RX 6800 / RX 6800 XT / RX 6900 XT / RX 6950 XT
+echo   [3] Radeon RX 7600 / RX 7600 XT
+echo   [4] Radeon RX 7700 XT / RX 7800 XT
+echo   [5] Radeon RX 7900 GRE / RX 7900 XT / RX 7900 XTX
+echo   [6] Radeon RX 9070 / RX 9070 XT
+echo.
+set /p "GPU_CHOICE=Enter the number for your GPU (1-6): "
+
+if "%GPU_CHOICE%"=="1" (
+    set "GPU_NAME=Radeon RX 6600 / 6650 XT / 6700"
+    set "GFX_ARCH=gfx1031"
+) else if "%GPU_CHOICE%"=="2" (
+    set "GPU_NAME=Radeon RX 6700 XT - 6950 XT"
+    set "GFX_ARCH=gfx1030"
+) else if "%GPU_CHOICE%"=="3" (
+    set "GPU_NAME=Radeon RX 7600 / 7600 XT"
+    set "GFX_ARCH=gfx1102"
+) else if "%GPU_CHOICE%"=="4" (
+    set "GPU_NAME=Radeon RX 7700 XT / 7800 XT"
+    set "GFX_ARCH=gfx1101"
+) else if "%GPU_CHOICE%"=="5" (
+    set "GPU_NAME=Radeon RX 7900 GRE / 7900 XT / 7900 XTX"
+    set "GFX_ARCH=gfx1100"
+) else if "%GPU_CHOICE%"=="6" (
+    set "GPU_NAME=Radeon RX 9070 / 9070 XT"
+    set "GFX_ARCH=gfx1201"
+) else (
+    echo.
+    echo [ERROR] Invalid selection. Please enter a number between 1 and 6.
+    timeout /t 2 >nul
+    goto SELECT_GPU
+)
 
 :: ============================================================================
 :: CONFIGURATION (ComfyUI First -> python_embeded inside ComfyUI)
@@ -33,8 +76,10 @@ set "PY_EXE=%PY_DIR%\python.exe"
 set "NODES_DIR=%COMFY_DIR%\custom_nodes"
 set "PATH=%PY_DIR%;%PY_DIR%\Scripts;%PATH%"
 
+cls
 echo ============================================================================
-echo  ComfyUI + Embedded Python %PYTHON_VER% + AMD ROCm (gfx1031) Installer
+echo  ComfyUI + Embedded Python %PYTHON_VER% + AMD ROCm Installer
+echo  Selected GPU: %GPU_NAME%
 echo  ComfyUI Path: %COMFY_DIR%
 echo  Python Path:  %PY_DIR%
 echo  AMD Index:    %AMD_INDEX%
@@ -89,11 +134,11 @@ if %errorlevel% neq 0 (
 "%PY_EXE%" "%PY_DIR%\get-pip.py" --no-warn-script-location
 del "%PY_DIR%\get-pip.py"
 
-:: 3. Install Build Tools, PyTorch + ROCm (gfx1031) from AMD Stable Repo
+:: 3. Install Build Tools, PyTorch + ROCm packages for selected GPU
 echo.
-echo [3/7] Installing Build Tools, PyTorch, TorchVision, TorchAudio ^& gfx1031 packages...
+echo [3/7] Installing Build Tools, PyTorch, TorchVision, TorchAudio ^& ROCm packages for %GPU_NAME%...
 "%PY_EXE%" -m pip install --upgrade pip wheel setuptools scikit-build-core cmake ninja cython --no-warn-script-location
-"%PY_EXE%" -m pip install --extra-index-url "%AMD_INDEX%" --extra-index-url "%AMD_PYTORCH_INDEX%" torch torchvision torchaudio amd-torch-device-gfx1031 amd-torchvision-device-gfx1031 rocm-sdk-device-gfx1031 --no-warn-script-location
+"%PY_EXE%" -m pip install --extra-index-url "%AMD_INDEX%" --extra-index-url "%AMD_PYTORCH_INDEX%" torch torchvision torchaudio amd-torch-device-%GFX_ARCH% amd-torchvision-device-%GFX_ARCH% rocm-sdk-device-%GFX_ARCH% --no-warn-script-location
 if %errorlevel% neq 0 (
     echo [ERROR] Failed to install PyTorch/ROCm packages. Check your internet connection or AMD repo availability.
     pause
