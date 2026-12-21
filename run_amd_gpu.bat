@@ -53,7 +53,7 @@ echo ==============================================================
 echo.
 echo Detecting AMD GPU and verifying real HIP computation...
 set "GPU_ARGS="
-for /f "delims=" %%A in ('"%PY_EXE%" "%COMFY_DIR%\gpu_helper.py" launch') do set "GPU_ARGS=%%A"
+for /f "usebackq delims=" %%A in (`""%PY_EXE%" "%COMFY_DIR%\gpu_helper.py" launch"`) do set "GPU_ARGS=%%A"
 if not defined GPU_ARGS (
  echo [ERROR] HIP could not execute on the AMD GPU.
  echo [TIP] Check torch version and run the installer to repair CPU-only torch.
