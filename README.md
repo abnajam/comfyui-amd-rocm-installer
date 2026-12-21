@@ -1,2 +1,7 @@
 Download the .bat file, run and enjoy for AMD Radeon RX 6700
 More GPUs will be added soon.
+The installer will clone comfyui, python embeded, amd rocm, torch etc.
+It will also install llama-cpp-python
+ComfyUI-Manager, GGUF, and Essential Custom Nodes will be installed
+Everything will be standalone in a new folder
+Windows only
