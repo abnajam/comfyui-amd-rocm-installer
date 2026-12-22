@@ -1,6 +1,6 @@
 # ComfyUI Zero-Touch Automated Installer & Toolkit (Linux Mint / Ubuntu)
 
-A zero-touch, hardware-aware Bash installer and management toolkit for **ComfyUI** on Linux Mint and Ubuntu. Designed to run unattended from a fresh OS install while protecting GPU-specific PyTorch wheels (AMD ROCm `whl-next` / NVIDIA CUDA) and supporting native Python 3.14. For windows install, use the install_or_update_comfyui.bat
+A zero-touch, hardware-aware Bash installer and management toolkit for **ComfyUI** on Linux Mint and Ubuntu. Designed to run unattended from a fresh OS install while protecting GPU-specific PyTorch wheels (AMD ROCm `whl-next` / NVIDIA CUDA) and supporting native Python 3.14. For windows install, use the install_or_update_comfyui.bat or install_or_update_comfyui_embeded.bat
 
 ---
 
