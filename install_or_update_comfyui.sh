@@ -671,21 +671,21 @@ EOF
     chmod +x "$INSTALL_DIR/run.sh"
 fi
 
-DESKTOP_ENTRY_CONTENT="[Desktop Entry]
+Dmkdir -p "$HOME/.local/share/applications"
+cat << EOF > "$HOME/.local/share/applications/comfyui.desktop"
+[Desktop Entry]
 Name=ComfyUI (${GPU_NAME})
 Name[en_US]=ComfyUI (${GPU_NAME})
 Comment=Node-based Stable Diffusion & LLM/VLM GUI
-Exec=bash -c "$INSTALL_DIR/run.sh; exec bash"
+Exec=bash -c "\"$INSTALL_DIR/run.sh\"; exec bash"
 Icon=applications-graphics
 Terminal=true
 Type=Application
-Categories=Graphics;ArtificialIntelligence;"
-
-mkdir -p "$HOME/.local/share/applications"
-echo "$DESKTOP_ENTRY_CONTENT" > "$HOME/.local/share/applications/comfyui.desktop"
+Categories=Graphics;ArtificialIntelligence;
+EOF
 
 if [ -d "$HOME/Desktop" ]; then
-    echo "$DESKTOP_ENTRY_CONTENT" > "$HOME/Desktop/ComfyUI.desktop"
+    cp "$HOME/.local/share/applications/comfyui.desktop" "$HOME/Desktop/ComfyUI.desktop"
     chmod +x "$HOME/Desktop/ComfyUI.desktop"
     gio set "$HOME/Desktop/ComfyUI.desktop" metadata::trusted true 2>/dev/null || true
 fi
