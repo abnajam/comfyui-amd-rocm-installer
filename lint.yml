@@ -1,40 +1,51 @@
-name: ShellCheck Lint
+name: ShellCheck & Syntax Lint
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [main, master]
     paths:
       - '**.sh'
       - '.github/workflows/lint.yml'
   pull_request:
-    branches: [ main, master ]
+    branches: [main, master]
     paths:
       - '**.sh'
       - '.github/workflows/lint.yml'
   workflow_dispatch:
 
-permissions:
-  contents: read
-
 jobs:
-  shellcheck:
-    name: Validate Shell Scripts
+  lint-shell-scripts:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify executable permissions & LF line endings
+      - name: Check for Windows CRLF line endings
         run: |
-          status=0
-          while IFS= read -r -d '' file; do
-            if grep -q $'\r$' "$file"; then
-              echo "::error file=$file::File contains Windows CRLF line endings. Convert to Unix LF."
-              status=1
+          mapfile -t sh_files < <(find . -type f -name '*.sh' | sort)
+          if [ ${#sh_files[@]} -eq 0 ]; then
+            echo "No .sh files found."
+            exit 0
+          fi
+          crlf_found=0
+          for file in "${sh_files[@]}"; do
+            if grep -q $'\r' "$file"; then
+              echo "::error file=${file}::File contains Windows CRLF line endings; convert to Unix LF."
+              crlf_found=1
             fi
-          done < <(find . -type f -name '*.sh' -not -path './.git/*' -print0)
-          exit $status
+          done
+          exit "$crlf_found"
 
-      - name: Run ShellCheck on all .sh files
+      - name: Run bash -n syntax check
         run: |
-          find . -type f -name '*.sh' -not -path './.git/*' -print0 | xargs -0 shellcheck --severity=warning --exclude=SC1090,SC1091
+          while IFS= read -r -d '' file; do
+            echo "Syntax checking: $file"
+            bash -n "$file"
+          done < <(find . -type f -name '*.sh' -print0 | sort -z)
+
+      - name: Run ShellCheck
+        run: |
+          while IFS= read -r -d '' file; do
+            echo "ShellChecking: $file"
+            shellcheck --severity=warning -e SC1090,SC1091 "$file"
+          done < <(find . -type f -name '*.sh' -print0 | sort -z)
