@@ -1,381 +1,669 @@
-@echo off
-setlocal EnableDelayedExpansion
-title ComfyUI Portable Automated Installer ^& Updater (Windows 11 - Embedded Python)
+#!/bin/bash
+set -e
 
-:: ==============================================================================
-:: ComfyUI Portable Automated Installer & Updater (Windows 11)
-::
-:: Features:
-::   - Installs portable ComfyUI directly in the current directory (%~dp0ComfyUI)
-::     alongside self-contained Embedded Python (%~dp0python_embeded)
-::   - Requires NO system-wide Python install (automatically downloads Python
-::     3.12.10 embeddable zip, enables site-packages in ._pth, & installs pip)
-::   - Auto-detects NVIDIA (with legacy Kepler GPU check), AMD, or CPU-only
-::   - Displays actual commercial GPU names (e.g., RX 6700 XT, RTX 3080, GT 740)
-::   - Skips llama-cpp-python build if already functional (unless --rebuild-llama)
-::   - Clones/updates ComfyUI + built-in Manager + all 18 custom nodes
-::   - Generates portable run.bat, update.bat, and a Windows Desktop shortcut
-::
-:: Directory Layout Created Where You Run This Script:
-::   .\python_embeded\   <- Self-contained Python 3.12 + pip + PyTorch + packages
-::   .\ComfyUI\          <- ComfyUI core, custom_nodes, and models
-::   .\run.bat           <- Portable launcher (uses .\python_embeded\python.exe)
-::   .\update.bat        <- Quick updater shortcut
-::
-:: Usage:
-::   install_or_update_comfyui.bat                     (Full auto-detect)
-::   install_or_update_comfyui.bat --gpu amd           (Force AMD)
-::   install_or_update_comfyui.bat --gpu nvidia        (Force NVIDIA)
-::   install_or_update_comfyui.bat --gpu cpu           (Force CPU-only)
-::   install_or_update_comfyui.bat --arch gfx1100      (Override AMD gfx target)
-::   install_or_update_comfyui.bat --cuda cu132        (Override CUDA tag: cu132/cu130/cu126)
-::   install_or_update_comfyui.bat --rebuild-llama     (Force recompile llama.cpp)
-::   install_or_update_comfyui.bat --retune-launch     (Regenerate run.bat)
-:: ==============================================================================
+# ==============================================================================
+# ComfyUI Zero-Touch Automated Installer & Updater (Linux Mint / Ubuntu)
+#
+# Features:
+#   - Resolves & displays actual commercial GPU names (e.g., RX 6700 XT, RTX 3080)
+#   - 100% non-interactive apt/driver setup (fresh OS ready)
+#   - Auto-detects NVIDIA (with driver-matched CUDA 13.x / 12.6 tag), AMD (exact gfx), or CPU
+#   - Uses native system Python (e.g., Python 3.14) and isolates AMD/CUDA wheel indexes
+#   - Locks torch/torchvision/torchaudio/triton via constraints.txt so node deps never overwrite GPU wheels
+#   - Auto-reboots & auto-resumes via one-shot systemd service if drivers/groups change
+#   - Live parallel custom node cloning/updating + [N/Total] dependency progress
+#   - Skips llama-cpp-python build if already functional (unless --rebuild-llama)
+#   - Auto-tunes VRAM flags, compile jobs, launch script, Start Menu, & Desktop icon
+#
+# Usage:
+#   bash install_or_update_comfyui.sh                     # Full zero-touch auto
+#   bash install_or_update_comfyui.sh --no-auto-reboot    # Prompt instead of rebooting
+#   bash install_or_update_comfyui.sh --gpu amd|nvidia|cpu
+#   bash install_or_update_comfyui.sh --arch gfxXXXX
+#   bash install_or_update_comfyui.sh --cuda cu132|cu130|cu126
+#   bash install_or_update_comfyui.sh --rebuild-llama
+#   bash install_or_update_comfyui.sh --retune-launch
+# ==============================================================================
 
-set "BASE_DIR=%~dp0"
-if "%BASE_DIR:~-1%"=="\" set "BASE_DIR=%BASE_DIR:~0,-1%"
-set "INSTALL_DIR=%BASE_DIR%\ComfyUI"
-set "PYTHON_DIR=%BASE_DIR%\python_embeded"
-set "PYTHON_EXE=%PYTHON_DIR%\python.exe"
+export DEBIAN_FRONTEND=noninteractive
+export NEEDRESTART_MODE=a
+export PIP_DISABLE_PIP_VERSION_CHECK=1
 
-set "PY_VER=3.12.10"
-set "PY_EMBED_URL=https://www.python.org/ftp/python/%PY_VER%/python-%PY_VER%-embed-amd64.zip"
-set "GET_PIP_URL=https://bootstrap.pypa.io/get-pip.py"
+SCRIPT_PATH="$(realpath "$0")"
+INSTALL_DIR="$HOME/ComfyUI"
+LOG_FILE="$HOME/comfyui_install.log"
 
-set "GPU_VENDOR=auto"
-set "AMD_GPU_ARCH=auto"
-set "NVIDIA_CUDA_TAG=auto"
-set "REBUILD_LLAMA=0"
-set "RETUNE_LAUNCH=0"
+GPU_VENDOR="auto"
+AMD_GPU_ARCH="auto"
+NVIDIA_CUDA_TAG="auto"
+REBUILD_LLAMA=false
+RETUNE_LAUNCH=false
+AUTO_REBOOT=true
 
-:parse_args
-if "%~1"=="" goto :args_done
-if /i "%~1"=="--rebuild-llama" (set "REBUILD_LLAMA=1" & shift & goto :parse_args)
-if /i "%~1"=="--retune-launch" (set "RETUNE_LAUNCH=1" & shift & goto :parse_args)
-if /i "%~1"=="--gpu" (set "GPU_VENDOR=%~2" & shift & shift & goto :parse_args)
-if /i "%~1"=="--arch" (set "AMD_GPU_ARCH=%~2" & shift & shift & goto :parse_args)
-if /i "%~1"=="--cuda" (set "NVIDIA_CUDA_TAG=%~2" & shift & shift & goto :parse_args)
-echo Unknown option: %~1
-exit /b 1
-:args_done
+exec > >(tee -a "$LOG_FILE") 2>&1
+echo "=== Started ComfyUI Automated Setup at $(date) ==="
 
-echo ==============================================================================
-echo  1. Checking Core Tools (Git, CMake, FFmpeg) ^& Setting Up Python Embedded
-echo ==============================================================================
+# ------------------------------------------------------------------------------
+# Supported AMD Targets in whl-next:
+#   CDNA / Instinct : gfx908, gfx90a, gfx942, gfx950
+#   RDNA 1 (RX 5000): gfx1010, gfx1011, gfx1012
+#   RDNA 2 (RX 6000): gfx1030, gfx1031, gfx1032, gfx1033, gfx1034, gfx1035, gfx1036
+#   RDNA 3 (RX 7000): gfx1100, gfx1101, gfx1102, gfx1103, gfx110x
+#   RDNA 3.5 (APUs) : gfx1150, gfx1151, gfx1152, gfx1153, gfx115x
+#   RDNA 4 (RX 9000): gfx12-0, gfx1200, gfx1201, gfx1250
+# ------------------------------------------------------------------------------
 
-for /f "tokens=2*" %%A in ('reg query "HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment" /v Path 2^>nul') do set "SYS_PATH=%%B"
-for /f "tokens=2*" %%A in ('reg query "HKCU\Environment" /v Path 2^>nul') do set "USR_PATH=%%B"
-set "PATH=%SYS_PATH%;%USR_PATH%;C:\Program Files\Git\cmd;C:\Program Files\CMake\bin;%PATH%"
+ORIG_ARGS=("$@")
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --rebuild-llama)  REBUILD_LLAMA=true; shift ;;
+        --retune-launch)  RETUNE_LAUNCH=true; shift ;;
+        --no-auto-reboot) AUTO_REBOOT=false; shift ;;
+        --gpu)            GPU_VENDOR="${2,,}"; shift 2 ;;
+        --arch)           AMD_GPU_ARCH="${2,,}"; shift 2 ;;
+        --cuda)           NVIDIA_CUDA_TAG="${2,,}"; shift 2 ;;
+        *)
+            echo "Unknown option: $1"
+            exit 1
+            ;;
+    esac
+done
 
-where git >nul 2>&1 || (
-    echo Installing Git via winget...
-    winget install --id Git.Git -e --source winget --accept-package-agreements --accept-source-agreements
+pip_retry() {
+    local attempt=1
+    local max_attempts=3
+    until pip install "$@"; do
+        if [ $attempt -ge $max_attempts ]; then
+            echo "ERROR: pip install failed after $max_attempts attempts: $*"
+            return 1
+        fi
+        echo "Warning: pip install failed (attempt $attempt/$max_attempts). Retrying in 5s..."
+        attempt=$((attempt + 1))
+        sleep 5
+    done
+}
+
+RESUME_SERVICE="$HOME/.config/systemd/user/comfyui-resume-install.service"
+if [ -f "$RESUME_SERVICE" ]; then
+    systemctl --user disable comfyui-resume-install.service >/dev/null 2>&1 || true
+    rm -f "$RESUME_SERVICE"
+    echo "Resumed automated installation after reboot."
+fi
+
+# Authenticate sudo once and cleanly terminate keep-alive loop on script exit
+sudo -v
+( while true; do sudo -n true; sleep 50; kill -0 "$$" 2>/dev/null || exit; done ) 2>/dev/null &
+SUDO_KEEPALIVE_PID=$!
+trap 'kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true' EXIT
+
+# ==============================================================================
+# 0. ENSURE CORE HARDWARE DETECTION TOOLS EXIST
+# ==============================================================================
+echo ""
+echo ">>> [Step 0/7] Checking core hardware detection tools..."
+if ! command -v lspci >/dev/null 2>&1; then
+    echo "  Installing pciutils..."
+    sudo apt-get update -qq && sudo apt-get install -y -qq pciutils
+fi
+if command -v update-pciids >/dev/null 2>&1; then
+    echo "  Updating local PCI ID database..."
+    sudo update-pciids -q 2>/dev/null || true
+fi
+
+# ==============================================================================
+# 1. HARDWARE PROFILING & ACTUAL COMMERCIAL GPU NAME RESOLUTION
+# ==============================================================================
+echo ""
+echo ">>> [Step 1/7] Profiling CPU, RAM, and GPU hardware..."
+CPU_CORES=$(nproc 2>/dev/null || echo 4)
+CPU_NAME=$(lscpu 2>/dev/null | awk -F: '/Model name/ {print $2; exit}' | xargs || echo "CPU")
+TOTAL_RAM_GB=$(awk '/MemTotal/ {printf "%.0f", $2/1024/1024}' /proc/meminfo)
+
+RAM_SAFE_JOBS=$(( TOTAL_RAM_GB / 3 ))
+[ "$RAM_SAFE_JOBS" -lt 1 ] && RAM_SAFE_JOBS=1
+BUILD_JOBS=$(( CPU_CORES < RAM_SAFE_JOBS ? CPU_CORES : RAM_SAFE_JOBS ))
+
+if [ "$GPU_VENDOR" == "auto" ]; then
+    if command -v nvidia-smi >/dev/null 2>&1 || lspci | grep -iE 'vga|3d|display' | grep -qi 'nvidia'; then
+        GPU_VENDOR="nvidia"
+    elif lspci | grep -iE 'vga|3d|display' | grep -qiE 'amd|ati|radeon'; then
+        GPU_VENDOR="amd"
+    else
+        GPU_VENDOR="cpu"
+    fi
+fi
+
+resolve_nvidia_name() {
+    local pci_line="$1"
+    local pci_id
+    pci_id=$(echo "$pci_line" | grep -oE '\[10de:[0-9a-fA-F]{4}\]' | tr -d '[]' | tr '[:upper:]' '[:lower:]')
+    case "$pci_id" in
+        10de:2b85) echo "NVIDIA GeForce RTX 5090" ;;
+        10de:2b87) echo "NVIDIA GeForce RTX 5090 D" ;;
+        10de:2c02) echo "NVIDIA GeForce RTX 5080" ;;
+        10de:2c05) echo "NVIDIA GeForce RTX 5070 Ti" ;;
+        10de:2f04) echo "NVIDIA GeForce RTX 5070" ;;
+        10de:2d04) echo "NVIDIA GeForce RTX 5060 Ti" ;;
+        10de:2d05) echo "NVIDIA GeForce RTX 5060" ;;
+        10de:2684) echo "NVIDIA GeForce RTX 4090" ;;
+        10de:2685) echo "NVIDIA GeForce RTX 4090 D" ;;
+        10de:2702) echo "NVIDIA GeForce RTX 4080 SUPER" ;;
+        10de:2704) echo "NVIDIA GeForce RTX 4080" ;;
+        10de:2705) echo "NVIDIA GeForce RTX 4070 Ti SUPER" ;;
+        10de:2782) echo "NVIDIA GeForce RTX 4070 Ti" ;;
+        10de:2783) echo "NVIDIA GeForce RTX 4070 SUPER" ;;
+        10de:2786) echo "NVIDIA GeForce RTX 4070" ;;
+        10de:2803|10de:2805) echo "NVIDIA GeForce RTX 4060 Ti" ;;
+        10de:2882) echo "NVIDIA GeForce RTX 4060" ;;
+        10de:2203) echo "NVIDIA GeForce RTX 3090 Ti" ;;
+        10de:2204) echo "NVIDIA GeForce RTX 3090" ;;
+        10de:2208) echo "NVIDIA GeForce RTX 3080 Ti" ;;
+        10de:2206|10de:2216) echo "NVIDIA GeForce RTX 3080" ;;
+        10de:2482) echo "NVIDIA GeForce RTX 3070 Ti" ;;
+        10de:2484|10de:2488) echo "NVIDIA GeForce RTX 3070" ;;
+        10de:2489|10de:24c9) echo "NVIDIA GeForce RTX 3060 Ti" ;;
+        10de:2503|10de:2504|10de:2544) echo "NVIDIA GeForce RTX 3060" ;;
+        10de:2507|10de:2582) echo "NVIDIA GeForce RTX 3050" ;;
+        10de:1e04|10de:1e07) echo "NVIDIA GeForce RTX 2080 Ti" ;;
+        10de:1e81) echo "NVIDIA GeForce RTX 2080 SUPER" ;;
+        10de:1e82|10de:1e87) echo "NVIDIA GeForce RTX 2080" ;;
+        10de:1e84) echo "NVIDIA GeForce RTX 2070 SUPER" ;;
+        10de:1f02|10de:1f07) echo "NVIDIA GeForce RTX 2070" ;;
+        10de:1f06) echo "NVIDIA GeForce RTX 2060 SUPER" ;;
+        10de:1f08|10de:1e89) echo "NVIDIA GeForce RTX 2060" ;;
+        10de:21c4) echo "NVIDIA GeForce GTX 1660 SUPER" ;;
+        10de:2182) echo "NVIDIA GeForce GTX 1660 Ti" ;;
+        10de:2184) echo "NVIDIA GeForce GTX 1660" ;;
+        10de:26b1) echo "NVIDIA RTX 6000 Ada Generation" ;;
+        10de:2230) echo "NVIDIA RTX A6000" ;;
+        10de:2231) echo "NVIDIA RTX A5000" ;;
+        10de:24b0) echo "NVIDIA RTX A4000" ;;
+        *)
+            local bracketed
+            bracketed=$(echo "$pci_line" | grep -oE '\[[^]]+\]' | head -n 1 | tr -d '[]')
+            if [ -n "$bracketed" ] && [[ "$bracketed" != 10de:* ]]; then
+                echo "NVIDIA $bracketed"
+            else
+                echo "$pci_line" | sed -E 's/^[0-9a-fA-F:.]+ [^:]+: //; s/ \(rev [0-9a-fA-F]+\)//'
+            fi
+            ;;
+    esac
+}
+
+resolve_amd_name() {
+    local pci_line="$1"
+    local pci_id
+    pci_id=$(echo "$pci_line" | grep -oE '\[1002:[0-9a-fA-F]{4}\]' | tr -d '[]' | tr '[:upper:]' '[:lower:]')
+
+    if command -v vulkaninfo >/dev/null 2>&1; then
+        local vk_name
+        vk_name=$(vulkaninfo --summary 2>/dev/null | awk -F= '/deviceName/ {print $2}' | grep -iE 'radeon|amd' | head -n 1 | xargs)
+        if [ -n "$vk_name" ] && [[ "${vk_name,,}" != *"llvmpipe"* ]]; then
+            echo "$vk_name"
+            return
+        fi
+    fi
+
+    case "$pci_id" in
+        1002:7550) echo "AMD Radeon RX 9070 XT / RX 9070" ;;
+        1002:7590) echo "AMD Radeon RX 9060 XT / RX 9060" ;;
+        1002:1586) echo "AMD Radeon 8060S / 8050S (Ryzen AI Max Strix Halo)" ;;
+        1002:150e) echo "AMD Radeon 890M / 880M (Ryzen AI 300)" ;;
+        1002:744c) echo "AMD Radeon RX 7900 XTX / RX 7900 XT / RX 7900 GRE" ;;
+        1002:7448) echo "AMD Radeon PRO W7900" ;;
+        1002:744a) echo "AMD Radeon PRO W7800" ;;
+        1002:747e) echo "AMD Radeon RX 7800 XT / RX 7700 XT" ;;
+        1002:7480) echo "AMD Radeon RX 7600 XT / RX 7600" ;;
+        1002:7483) echo "AMD Radeon PRO W7600 / W7500" ;;
+        1002:15bf|1002:15c8) echo "AMD Radeon 780M / 760M / 740M" ;;
+        1002:73a5) echo "AMD Radeon RX 6950 XT" ;;
+        1002:73af) echo "AMD Radeon RX 6900 XT" ;;
+        1002:73bf) echo "AMD Radeon RX 6800 XT / RX 6800" ;;
+        1002:73df) echo "AMD Radeon RX 6750 XT / RX 6700 XT / RX 6700" ;;
+        1002:73ef) echo "AMD Radeon RX 6650 XT / RX 6600 XT" ;;
+        1002:73ff) echo "AMD Radeon RX 6600" ;;
+        1002:743f) echo "AMD Radeon RX 6500 XT / RX 6400" ;;
+        1002:731f) echo "AMD Radeon RX 5700 XT / RX 5700 / RX 5600 XT" ;;
+        1002:7340) echo "AMD Radeon RX 5500 XT / RX 5500" ;;
+        1002:74a1|1002:74a0) echo "AMD Instinct MI300X / MI300A" ;;
+        1002:7408|1002:740c) echo "AMD Instinct MI250X / MI210" ;;
+        1002:738c|1002:738e) echo "AMD Instinct MI100" ;;
+        *)
+            local bracketed
+            bracketed=$(echo "$pci_line" | grep -oE '\[[^]]+\]' | head -n 1 | tr -d '[]')
+            if [ -n "$bracketed" ] && [[ "$bracketed" != 1002:* ]]; then
+                echo "AMD $bracketed"
+            else
+                echo "$pci_line" | sed -E 's/^[0-9a-fA-F:.]+ [^:]+: //; s/ \(rev [0-9a-fA-F]+\)//'
+            fi
+            ;;
+    esac
+}
+
+GPU_NAME="None (CPU-Only Mode)"
+VRAM_MB=0
+EXTRA_ENV_LINES=""
+EXTRA_COMFY_FLAGS=""
+
+if [ "$GPU_VENDOR" == "nvidia" ]; then
+    NV_PCI_LINE=$(lspci -nn | grep -iE 'vga|3d|display' | grep -i 'nvidia' | head -n 1 || true)
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        GPU_NAME=$(nvidia-smi --query-gpu=name --format=csv,noheader | head -n 1 | xargs)
+        VRAM_MB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -n 1 | xargs)
+        DRIVER_MAJOR=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -n 1 | cut -d. -f1 | xargs)
+        if [ "$NVIDIA_CUDA_TAG" == "auto" ]; then
+            if [ "${DRIVER_MAJOR:-0}" -ge 580 ]; then
+                NVIDIA_CUDA_TAG="cu132"
+            else
+                NVIDIA_CUDA_TAG="cu126"
+            fi
+        fi
+    else
+        GPU_NAME=$(resolve_nvidia_name "$NV_PCI_LINE")
+        [ "$NVIDIA_CUDA_TAG" == "auto" ] && NVIDIA_CUDA_TAG="cu130"
+    fi
+elif [ "$GPU_VENDOR" == "amd" ]; then
+    AMD_PCI_LINE=$(lspci -nn | grep -iE 'vga|3d|display' | grep -iE 'amd|ati|radeon' | head -n 1 || true)
+    GPU_NAME=$(resolve_amd_name "$AMD_PCI_LINE")
+
+    # Pick the largest dedicated VRAM device (ignores small iGPU carve-outs if both exist)
+    for vram_file in /sys/class/drm/card*/device/mem_info_vram_total; do
+        if [ -f "$vram_file" ]; then
+            CUR_VRAM_MB=$(( $(cat "$vram_file") / 1024 / 1024 ))
+            [ "$CUR_VRAM_MB" -gt "$VRAM_MB" ] && VRAM_MB="$CUR_VRAM_MB"
+        fi
+    done
+
+    if [ "$AMD_GPU_ARCH" == "auto" ]; then
+        if command -v rocminfo >/dev/null 2>&1; then
+            AMD_GPU_ARCH=$(rocminfo | grep -oE 'gfx[0-9a-z-]+' | grep -v 'gfx000' | head -n 1 || true)
+        fi
+        if [ -z "$AMD_GPU_ARCH" ] || [ "$AMD_GPU_ARCH" == "auto" ]; then
+            GPU_LOWER="${GPU_NAME,,}"
+            case "$GPU_LOWER" in
+                *"9070"*)                                      AMD_GPU_ARCH="gfx1201" ;;
+                *"9060"*)                                      AMD_GPU_ARCH="gfx1200" ;;
+                *"strix halo"*|*"8060s"*|*"8050s"*|*"ai max"*) AMD_GPU_ARCH="gfx1151" ;;
+                *"890m"*|*"880m"*|*"strix"*)                   AMD_GPU_ARCH="gfx1150" ;;
+                *"7900"*|*"w7900"*|*"w7800"*)                  AMD_GPU_ARCH="gfx1100" ;;
+                *"7800"*|*"7700"*)                             AMD_GPU_ARCH="gfx1101" ;;
+                *"7600"*|*"w7600"*|*"w7500"*)                  AMD_GPU_ARCH="gfx1102" ;;
+                *"780m"*|*"760m"*|*"740m"*)                    AMD_GPU_ARCH="gfx1103" ;;
+                *"6950"*|*"6900"*|*"6800"*|*"w6800"*)          AMD_GPU_ARCH="gfx1030" ;;
+                *"6750"*|*"6700"*)                             AMD_GPU_ARCH="gfx1031" ;;
+                *"6650"*|*"6600"*|*"w6600"*)                   AMD_GPU_ARCH="gfx1032" ;;
+                *"6500"*|*"6400"*)                             AMD_GPU_ARCH="gfx1034" ;;
+                *"5700"*|*"5600"*)                             AMD_GPU_ARCH="gfx1010" ;;
+                *"5500"*)                                      AMD_GPU_ARCH="gfx1012" ;;
+                *"mi300"*)                                     AMD_GPU_ARCH="gfx942"  ;;
+                *"mi250"*|*"mi210"*|*"mi200"*)              AMD_GPU_ARCH="gfx90a"  ;;
+                *"mi100"*)                                     AMD_GPU_ARCH="gfx908"  ;;
+                *)                                             AMD_GPU_ARCH="gfx1100" ;;
+            esac
+        fi
+    fi
+
+    case "$AMD_GPU_ARCH" in
+        gfx1031|gfx1032|gfx1034|gfx1035|gfx1036)
+            EXTRA_ENV_LINES="export HSA_OVERRIDE_GFX_VERSION=10.3.0"
+            EXTRA_COMFY_FLAGS="--use-pytorch-cross-attention"
+            ;;
+        gfx1010|gfx1011|gfx1012)
+            EXTRA_ENV_LINES="export HSA_OVERRIDE_GFX_VERSION=10.1.0"
+            EXTRA_COMFY_FLAGS="--use-pytorch-cross-attention"
+            ;;
+        gfx1101|gfx1102)
+            EXTRA_ENV_LINES="export HSA_OVERRIDE_GFX_VERSION=11.0.0"
+            ;;
+    esac
+else
+    EXTRA_ENV_LINES="export OMP_NUM_THREADS=${CPU_CORES}
+export OPENBLAS_NUM_THREADS=${CPU_CORES}"
+    EXTRA_COMFY_FLAGS="--cpu"
+fi
+
+VRAM_GB=$(( VRAM_MB / 1024 ))
+VRAM_FLAG=""
+if [ "$GPU_VENDOR" != "cpu" ] && [ "$VRAM_MB" -gt 0 ]; then
+    if [ "$VRAM_MB" -le 6500 ]; then
+        VRAM_FLAG="--lowvram"
+    elif [ "$VRAM_MB" -ge 15500 ] && [ "$TOTAL_RAM_GB" -ge 30 ]; then
+        VRAM_FLAG="--highvram"
+    fi
+fi
+
+echo "=============================================================================="
+echo "Detected Hardware Profile:"
+echo "  - Backend    : ${GPU_VENDOR^^}"
+echo "  - CPU        : ${CPU_NAME} (${CPU_CORES} threads, ${TOTAL_RAM_GB} GB RAM)"
+echo "  - GPU Model  : ${GPU_NAME}"
+[ "$GPU_VENDOR" == "amd" ]    && echo "  - AMD Target : ${AMD_GPU_ARCH}"
+[ "$GPU_VENDOR" == "nvidia" ] && echo "  - CUDA Tag   : ${NVIDIA_CUDA_TAG}"
+[ "$VRAM_MB" -gt 0 ]          && echo "  - GPU VRAM   : ${VRAM_GB} GB (${VRAM_MB} MB)"
+echo "  - Build Jobs : ${BUILD_JOBS}"
+echo "=============================================================================="
+
+# ==============================================================================
+# 2. NON-INTERACTIVE SYSTEM PACKAGE INSTALLATION
+# ==============================================================================
+echo ""
+echo ">>> [Step 2/7] Checking required APT system packages..."
+REQUIRED_PKGS=(
+    git git-lfs curl wget ca-certificates pciutils unzip tar
+    python3 python3-venv python3-pip python3-dev python3-tk
+    build-essential cmake ninja-build pkg-config
+    libomp-dev libopenblas-dev libssl-dev libffi-dev
+    ffmpeg libgl1 libglib2.0-0 libsm6 libxext6 libxrender1
+    libsndfile1 libportaudio2 libjpeg-dev zlib1g-dev libpng-dev
 )
 
-where cmake >nul 2>&1 || (
-    echo Installing CMake via winget...
-    winget install --id Kitware.CMake -e --source winget --accept-package-agreements --accept-source-agreements
+if [ "$GPU_VENDOR" == "amd" ]; then
+    REQUIRED_PKGS+=(libvulkan1 libvulkan-dev vulkan-tools glslang-tools glslc mesa-vulkan-drivers)
+elif [ "$GPU_VENDOR" == "nvidia" ]; then
+    REQUIRED_PKGS+=(nvidia-cuda-toolkit gcc-12 g++-12)
+fi
+
+MISSING_PKGS=()
+for pkg in "${REQUIRED_PKGS[@]}"; do
+    dpkg -s "$pkg" >/dev/null 2>&1 || MISSING_PKGS+=("$pkg")
+done
+
+if [ ${#MISSING_PKGS[@]} -gt 0 ]; then
+    echo "  Installing ${#MISSING_PKGS[@]} missing system packages: ${MISSING_PKGS[*]}"
+    sudo apt-get update -qq
+    sudo apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" "${MISSING_PKGS[@]}"
+else
+    echo "  All required system packages are already installed."
+fi
+
+git lfs install >/dev/null 2>&1 || true
+
+# ==============================================================================
+# 3. AUTOMATIC GPU DRIVER / GROUP SETUP + ONE-SHOT AUTO-RESUME ON REBOOT
+# ==============================================================================
+echo ""
+echo ">>> [Step 3/7] Verifying GPU drivers and render/video group permissions..."
+NEEDS_REBOOT=false
+if [ "$GPU_VENDOR" == "amd" ]; then
+    if ! id -nG "$USER" | grep -qw "render" || ! id -nG "$USER" | grep -qw "video"; then
+        echo "  Adding $USER to render and video groups..."
+        sudo usermod -aG render,video "$USER"
+        NEEDS_REBOOT=true
+    else
+        echo "  User $USER already belongs to render and video groups."
+    fi
+elif [ "$GPU_VENDOR" == "nvidia" ]; then
+    if ! command -v nvidia-smi >/dev/null 2>&1 && command -v ubuntu-drivers >/dev/null 2>&1; then
+        echo "  Installing proprietary NVIDIA driver for ${GPU_NAME}..."
+        sudo ubuntu-drivers install
+        NEEDS_REBOOT=true
+    else
+        echo "  NVIDIA driver already present."
+    fi
+fi
+
+if [ "$NEEDS_REBOOT" = true ]; then
+    mkdir -p "$(dirname "$RESUME_SERVICE")"
+    ESCAPED_ARGS=""
+    [ ${#ORIG_ARGS[@]} -gt 0 ] && ESCAPED_ARGS=$(printf ' %q' "${ORIG_ARGS[@]}")
+
+    cat << EOF > "$RESUME_SERVICE"
+[Unit]
+Description=Resume ComfyUI Automated Installation after Reboot
+After=network-online.target graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env bash "$SCRIPT_PATH"${ESCAPED_ARGS}
+
+[Install]
+WantedBy=default.target
+EOF
+    systemctl --user enable comfyui-resume-install.service >/dev/null 2>&1 || true
+
+    if [ "$AUTO_REBOOT" = true ]; then
+        echo "GPU driver/group permissions applied. Rebooting in 5 seconds and resuming automatically..."
+        sleep 5
+        sudo reboot
+        exit 0
+    else
+        echo "IMPORTANT: Reboot required to activate GPU permissions/drivers. After rebooting, setup will resume automatically (or run: bash $SCRIPT_PATH)."
+        exit 0
+    fi
+fi
+
+# ==============================================================================
+# 4. INSTALL OR UPDATE COMFYUI & PYTHON VENV + TORCH LOCK
+# ==============================================================================
+echo ""
+echo ">>> [Step 4/7] Setting up ComfyUI repository, Python venv, and PyTorch..."
+GH_HOST="https://github.com"
+COMFY_REPO="${GH_HOST}/Comfy-Org/ComfyUI.git"
+LLAMA_REPO="${GH_HOST}/JamePeng/llama-cpp-python.git"
+
+AMD_HOST="https://stable.repo.amd.com"
+ROCM_INDEX="${AMD_HOST}/rocm/whl-next/"
+AMD_TORCH_INDEX="${AMD_HOST}/rocm/pytorch/whl-next/"
+
+TORCH_WHL_HOST="https://download.pytorch.org/whl"
+NV_TORCH_INDEX="${TORCH_WHL_HOST}/${NVIDIA_CUDA_TAG}"
+CPU_TORCH_INDEX="${TORCH_WHL_HOST}/cpu"
+
+if [ -d "$INSTALL_DIR/.git" ]; then
+    echo "  Updating existing ComfyUI installation..."
+    git -C "$INSTALL_DIR" pull --ff-only
+else
+    echo "  Cloning ComfyUI into $INSTALL_DIR..."
+    git clone --depth 1 --progress "$COMFY_REPO" "$INSTALL_DIR"
+fi
+
+cd "$INSTALL_DIR"
+if [ ! -d ".venv" ]; then
+    echo "  Creating Python virtual environment at $INSTALL_DIR/.venv..."
+    python3 -m venv .venv
+fi
+source .venv/bin/activate
+echo "  Using Python interpreter: $(python --version)"
+echo "  Upgrading core build tools (pip, wheel, setuptools, packaging, ninja, cmake)..."
+pip_retry --upgrade pip wheel setuptools packaging ninja cmake
+
+if [ "$GPU_VENDOR" == "amd" ]; then
+    echo "  Installing AMD ROCm PyTorch wheels for ${AMD_GPU_ARCH}..."
+    pip_retry --upgrade       "torch[device-${AMD_GPU_ARCH}]"       "torchvision[device-${AMD_GPU_ARCH}]"       "torchaudio"       --index-url "$AMD_TORCH_INDEX"       --extra-index-url "$ROCM_INDEX"
+
+    echo "  Installing optional AMD ROCm Triton wheel..."
+    pip install --upgrade "triton"       --index-url "$ROCM_INDEX"       --extra-index-url "$AMD_TORCH_INDEX" || echo "  Warning: Optional triton wheel skipped."
+elif [ "$GPU_VENDOR" == "nvidia" ]; then
+    echo "  Installing NVIDIA CUDA (${NVIDIA_CUDA_TAG}) PyTorch wheels..."
+    pip_retry --upgrade torch torchvision torchaudio --index-url "$NV_TORCH_INDEX"
+else
+    echo "  Installing CPU-only PyTorch wheels..."
+    pip_retry --upgrade torch torchvision torchaudio --index-url "$CPU_TORCH_INDEX"
+fi
+
+# Lock installed GPU/CPU torch stack into constraints.txt so PyPI never replaces it
+CONSTRAINTS_FILE="$INSTALL_DIR/constraints.txt"
+pip freeze | grep -iE '^(torch|torchvision|torchaudio|triton|pytorch-triton-rocm)==' > "$CONSTRAINTS_FILE" || true
+echo "  Locked PyTorch packages in $CONSTRAINTS_FILE:"
+sed 's/^/    /' "$CONSTRAINTS_FILE"
+
+echo "  Installing ComfyUI core requirements..."
+pip_retry --upgrade -c "$CONSTRAINTS_FILE" -r requirements.txt
+if [ -f "manager_requirements.txt" ]; then
+    echo "  Installing ComfyUI Manager requirements..."
+    pip_retry --upgrade -c "$CONSTRAINTS_FILE" -r manager_requirements.txt
+fi
+
+# ==============================================================================
+# 5. CHECK LLAMA-CPP-PYTHON (SKIP COMPILE IF ALREADY INSTALLED)
+# ==============================================================================
+echo ""
+echo ">>> [Step 5/7] Checking / building llama-cpp-python..."
+if [ "$REBUILD_LLAMA" = false ] && python -c "import llama_cpp; from llama_cpp import Llama; print('  Found existing llama-cpp-python:', getattr(llama_cpp, '__version__', 'installed'))" 2>/dev/null; then
+    echo "  Skipping llama-cpp-python compilation (already installed)."
+else
+    echo "  Building/installing llama-cpp-python (${GPU_VENDOR^^}) using ${BUILD_JOBS} parallel jobs..."
+    export CMAKE_BUILD_PARALLEL_LEVEL="$BUILD_JOBS"
+    export MAX_JOBS="$BUILD_JOBS"
+    if [ "$GPU_VENDOR" == "amd" ]; then
+        CMAKE_ARGS="-DGGML_VULKAN=on -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF"         pip_retry --upgrade --force-reinstall --no-cache-dir -c "$CONSTRAINTS_FILE" "llama-cpp-python @ git+${LLAMA_REPO}"
+    elif [ "$GPU_VENDOR" == "nvidia" ]; then
+        CUDA_WHEEL_INDEX="${GH_HOST}/JamePeng/llama-cpp-python/releases/expanded_assets/latest"
+        if ! pip install --upgrade --force-reinstall --no-cache-dir -c "$CONSTRAINTS_FILE" llama-cpp-python --extra-index-url "$CUDA_WHEEL_INDEX" 2>/dev/null; then
+            CC=gcc-12 CXX=g++-12             CMAKE_ARGS="-DGGML_CUDA=on -DCMAKE_CUDA_HOST_COMPILER=g++-12 -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF"             pip_retry --upgrade --force-reinstall --no-cache-dir -c "$CONSTRAINTS_FILE" "llama-cpp-python @ git+${LLAMA_REPO}"
+        fi
+    else
+        CMAKE_ARGS="-DGGML_BLAS=ON -DGGML_BLAS_VENDOR=OpenBLAS -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF"         pip_retry --upgrade --force-reinstall --no-cache-dir -c "$CONSTRAINTS_FILE" "llama-cpp-python @ git+${LLAMA_REPO}"
+    fi
+fi
+
+# ==============================================================================
+# 6. PARALLEL CUSTOM NODE CLONING/UPDATING & SEQUENTIAL PIP INSTALLS
+# ==============================================================================
+echo ""
+echo ">>> [Step 6/7] Syncing custom nodes and installing node dependencies..."
+if [ "$GPU_VENDOR" == "amd" ]; then
+    LLM_NODE="${GH_HOST}/abnajam/ComfyUI-llama-cpp_vlm-amd.git"
+else
+    LLM_NODE="${GH_HOST}/lihaoyun6/ComfyUI-llama-cpp_vlm.git"
+fi
+
+CUSTOM_NODES=(
+    "${GH_HOST}/pixaroma/ComfyUI-Pixaroma.git"
+    "${GH_HOST}/kijai/ComfyUI-KJNodes.git"
+    "${GH_HOST}/cubiq/ComfyUI_essentials.git"
+    "${GH_HOST}/rgthree/rgthree-comfy.git"
+    "${GH_HOST}/pythongosssss/ComfyUI-Custom-Scripts.git"
+    "${GH_HOST}/crystian/ComfyUI-Crystools.git"
+    "${GH_HOST}/yolain/ComfyUI-Easy-Use.git"
+    "${GH_HOST}/WASasquatch/was-node-suite-comfyui.git"
+    "$LLM_NODE"
+    "${GH_HOST}/city96/ComfyUI-GGUF.git"
+    "${GH_HOST}/ltdrdata/ComfyUI-Impact-Pack.git"
+    "${GH_HOST}/ltdrdata/ComfyUI-Impact-Subpack.git"
+    "${GH_HOST}/Fannovel16/comfyui_controlnet_aux.git"
+    "${GH_HOST}/cubiq/ComfyUI_IPAdapter_plus.git"
+    "${GH_HOST}/ssitu/ComfyUI_UltimateSDUpscale.git"
+    "${GH_HOST}/Kosinkadink/ComfyUI-VideoHelperSuite.git"
+    "${GH_HOST}/kijai/ComfyUI-WanVideoWrapper.git"
+    "${GH_HOST}/Fannovel16/ComfyUI-Frame-Interpolation.git"
 )
 
-where ffmpeg >nul 2>&1 || (
-    echo Installing FFmpeg via winget...
-    winget install --id Gyan.FFmpeg -e --source winget --accept-package-agreements --accept-source-agreements
-)
+mkdir -p "$INSTALL_DIR/custom_nodes"
+cd "$INSTALL_DIR/custom_nodes"
 
-for /f "tokens=2*" %%A in ('reg query "HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment" /v Path 2^>nul') do set "SYS_PATH=%%B"
-for /f "tokens=2*" %%A in ('reg query "HKCU\Environment" /v Path 2^>nul') do set "USR_PATH=%%B"
-set "PATH=%PYTHON_DIR%;%PYTHON_DIR%\Scripts;%SYS_PATH%;%USR_PATH%;C:\Program Files\Git\cmd;C:\Program Files\CMake\bin;%PATH%"
+echo "=== Updating existing custom nodes in parallel ==="
+UPDATED_COUNT=0
+for dir in "$INSTALL_DIR/custom_nodes"/*/; do
+    if [ -d "${dir}.git" ]; then
+        UPDATED_COUNT=$((UPDATED_COUNT + 1))
+        node_name=$(basename "$dir")
+        (
+            if output=$(GIT_TERMINAL_PROMPT=0 git -C "$dir" pull --ff-only 2>&1); then
+                summary=$(echo "$output" | tail -n 1)
+                echo "  [UPDATED] ${node_name}: ${summary}"
+            else
+                echo "  [WARN]    Failed to update ${node_name}: ${output}"
+            fi
+        ) &
+    fi
+done
+[ "$UPDATED_COUNT" -eq 0 ] && echo "  No existing custom nodes to update."
+wait
 
-:: Download & configure portable Python Embedded in .\python_embeded if not present
-if not exist "%PYTHON_EXE%" (
-    echo Downloading Python %PY_VER% Embedded into %PYTHON_DIR%...
-    if not exist "%PYTHON_DIR%" mkdir "%PYTHON_DIR%"
-    set "PY_ZIP=%TEMP%\python-%PY_VER%-embed-amd64.zip"
-    powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri '%PY_EMBED_URL%' -OutFile '!PY_ZIP!'; Expand-Archive -Path '!PY_ZIP!' -DestinationPath '%PYTHON_DIR%' -Force; Remove-Item '!PY_ZIP!' -Force"
+echo "=== Cloning missing custom nodes in parallel ==="
+CLONED_COUNT=0
+for repo in "${CUSTOM_NODES[@]}"; do
+    node_dir=$(basename "$repo" .git)
+    if [ ! -d "$node_dir" ]; then
+        CLONED_COUNT=$((CLONED_COUNT + 1))
+        (
+            echo "  [CLONING] ${node_dir}..."
+            if output=$(GIT_TERMINAL_PROMPT=0 git clone --depth 1 "$repo" 2>&1); then
+                echo "  [DONE]    Cloned ${node_dir}"
+            else
+                echo "  [WARN]    Failed to clone ${node_dir}: ${output}"
+            fi
+        ) &
+    fi
+done
+[ "$CLONED_COUNT" -eq 0 ] && echo "  All curated custom nodes are already cloned."
+wait
 
-    :: Enable import site and add ..\ComfyUI + Lib\site-packages to python312._pth
-    for %%F in ("%PYTHON_DIR%\python*._pth") do (
-        > "%%~fF" (
-            echo python312.zip
-            echo .
-            echo ..\ComfyUI
-            echo Lib\site-packages
-            echo import site
-        )
-    )
+echo "=== Installing Python dependencies for all custom nodes ==="
+export PIP_CONSTRAINT="$CONSTRAINTS_FILE"
+NODE_DIRS=("$INSTALL_DIR/custom_nodes"/*/)
+TOTAL_NODES=${#NODE_DIRS[@]}
+CURRENT_NODE=0
 
-    :: Bootstrap pip inside python_embeded
-    echo Installing pip into %PYTHON_DIR%...
-    set "GET_PIP=%TEMP%\get-pip.py"
-    powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri '%GET_PIP_URL%' -OutFile '!GET_PIP!'"
-    "%PYTHON_EXE%" "!GET_PIP!" --no-warn-script-location
-    del "!GET_PIP!" >nul 2>&1
-) else (
-    echo Reusing existing Embedded Python at %PYTHON_DIR%...
-)
+for dir in "${NODE_DIRS[@]}"; do
+    if [ -d "$dir" ]; then
+        CURRENT_NODE=$((CURRENT_NODE + 1))
+        node_name=$(basename "$dir")
+        echo "  [${CURRENT_NODE}/${TOTAL_NODES}] Checking dependencies for ${node_name}..."
+        if [ -f "${dir}requirements.txt" ]; then
+            echo "    -> Installing requirements.txt for ${node_name}..."
+            pip install --upgrade-strategy only-if-needed -c "$CONSTRAINTS_FILE" -r "${dir}requirements.txt"                 || echo "    [WARN] Some packages in ${node_name}/requirements.txt failed."
+        fi
+        if [ -f "${dir}install.py" ]; then
+            echo "    -> Running install.py for ${node_name}..."
+            python "${dir}install.py"                 || echo "    [WARN] ${node_name}/install.py exited with a non-zero status."
+        fi
+    fi
+done
+unset PIP_CONSTRAINT
 
-"%PYTHON_EXE%" -m pip install --upgrade pip wheel setuptools packaging ninja cmake --no-warn-script-location
+mkdir -p "$INSTALL_DIR/models"/{checkpoints,unet,loras,vae,clip,text_encoders,controlnet,upscale_models,embeddings,LLM}
 
-echo ==============================================================================
-echo  2. Profiling Hardware (CPU, RAM, GPU Model, VRAM)
-echo ==============================================================================
+# ==============================================================================
+# 7. VERIFY & GENERATE LAUNCH SCRIPT, START MENU ENTRY & DESKTOP ICON
+# ==============================================================================
+echo ""
+echo ">>> [Step 7/7] Verifying GPU acceleration and generating launchers..."
+cd "$INSTALL_DIR"
+[ -n "$EXTRA_ENV_LINES" ] && eval "$EXTRA_ENV_LINES"
+python -c "import torch; print('  PyTorch:', torch.__version__, '| GPU available:', torch.cuda.is_available(), '| Hardware: ${GPU_NAME}')"
 
-set "DETECTED_VENDOR=cpu"
-set "DETECTED_GPU=None (CPU-Only Mode)"
-set "DETECTED_VRAM_MB=0"
-set "DETECTED_CUDA_TAG=cu130"
-set "DETECTED_CPU=CPU"
-set "DETECTED_CORES=%NUMBER_OF_PROCESSORS%"
-set "DETECTED_RAM_GB=16"
-set "LEGACY_GPU_WARN=0"
+if [ ! -f "$INSTALL_DIR/run.sh" ] || [ "$RETUNE_LAUNCH" = true ]; then
+    TUNED_ARGS=$(echo "--enable-manager $VRAM_FLAG $EXTRA_COMFY_FLAGS --listen 127.0.0.1 --port 8188" | xargs)
+    cat << EOF > "$INSTALL_DIR/run.sh"
+#!/bin/bash
+cd "\$(dirname "\$0")"
+source .venv/bin/activate
 
-set "PS_DETECT=%TEMP%\comfy_hw_detect.ps1"
-if exist "%PS_DETECT%" del "%PS_DETECT%" >nul 2>&1
+# Auto-tuned hardware environment for: ${GPU_NAME} (${VRAM_GB} GB VRAM)
+${EXTRA_ENV_LINES}
 
->> "%PS_DETECT%" echo $cpu = (Get-CimInstance Win32_Processor ^| Select-Object -First 1).Name.Trim()
->> "%PS_DETECT%" echo $cores = [Environment]::ProcessorCount
->> "%PS_DETECT%" echo $ramGb = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
->> "%PS_DETECT%" echo $gpus = Get-CimInstance Win32_VideoController
->> "%PS_DETECT%" echo $vendor = $env:GPU_VENDOR.ToLower()
->> "%PS_DETECT%" echo $cudaTag = $env:NVIDIA_CUDA_TAG.ToLower()
->> "%PS_DETECT%" echo $gpuName = 'None (CPU-Only Mode)'
->> "%PS_DETECT%" echo $vramMb = 0
->> "%PS_DETECT%" echo $legacyWarn = 0
->> "%PS_DETECT%" echo $nvGpu = $gpus ^| Where-Object { $_.Name -match 'NVIDIA' } ^| Select-Object -First 1
->> "%PS_DETECT%" echo $amdGpu = $gpus ^| Where-Object { $_.Name -match 'AMD^|Radeon^|ATI' -and $_.Name -notmatch 'Microsoft Basic' } ^| Select-Object -First 1
->> "%PS_DETECT%" echo if ($vendor -eq 'auto') {
->> "%PS_DETECT%" echo     if ($nvGpu) { $vendor = 'nvidia' }
->> "%PS_DETECT%" echo     elseif ($amdGpu) { $vendor = 'amd' }
->> "%PS_DETECT%" echo     else { $vendor = 'cpu' }
->> "%PS_DETECT%" echo }
->> "%PS_DETECT%" echo if ($vendor -eq 'nvidia') {
->> "%PS_DETECT%" echo     if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
->> "%PS_DETECT%" echo         $gpuName = (nvidia-smi --query-gpu=name --format=csv,noheader ^| Select-Object -First 1).Trim()
->> "%PS_DETECT%" echo         $vramMb = [int](nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits ^| Select-Object -First 1).Trim()
->> "%PS_DETECT%" echo         $drv = (nvidia-smi --query-gpu=driver_version --format=csv,noheader ^| Select-Object -First 1).Trim()
->> "%PS_DETECT%" echo         $drvMajor = [int]($drv.Split('.')[0])
->> "%PS_DETECT%" echo         if ($cudaTag -eq 'auto') {
->> "%PS_DETECT%" echo             if ($drvMajor -ge 580) { $cudaTag = 'cu132' } else { $cudaTag = 'cu126' }
->> "%PS_DETECT%" echo         }
->> "%PS_DETECT%" echo     } elseif ($nvGpu) {
->> "%PS_DETECT%" echo         $gpuName = $nvGpu.Name.Trim()
->> "%PS_DETECT%" echo         $vramMb = [math]::Round($nvGpu.AdapterRAM / 1MB)
->> "%PS_DETECT%" echo         if ($cudaTag -eq 'auto') { $cudaTag = 'cu130' }
->> "%PS_DETECT%" echo     }
->> "%PS_DETECT%" echo     if ($gpuName -match 'GT\s*(6\d\d^|710^|720^|730^|740)^|GTX\s*(6\d\d^|760^|770^|780)') {
->> "%PS_DETECT%" echo         if ($env:GPU_VENDOR.ToLower() -eq 'auto') {
->> "%PS_DETECT%" echo             $vendor = 'cpu'
->> "%PS_DETECT%" echo             $legacyWarn = 1
->> "%PS_DETECT%" echo         }
->> "%PS_DETECT%" echo     }
->> "%PS_DETECT%" echo } elseif ($vendor -eq 'amd' -and $amdGpu) {
->> "%PS_DETECT%" echo     $gpuName = $amdGpu.Name.Trim()
->> "%PS_DETECT%" echo     $vramMb = [math]::Round($amdGpu.AdapterRAM / 1MB)
->> "%PS_DETECT%" echo }
->> "%PS_DETECT%" echo Write-Output "DETECTED_VENDOR=$vendor"
->> "%PS_DETECT%" echo Write-Output "DETECTED_GPU=$gpuName"
->> "%PS_DETECT%" echo Write-Output "DETECTED_VRAM_MB=$vramMb"
->> "%PS_DETECT%" echo Write-Output "DETECTED_CUDA_TAG=$cudaTag"
->> "%PS_DETECT%" echo Write-Output "DETECTED_CPU=$cpu"
->> "%PS_DETECT%" echo Write-Output "DETECTED_CORES=$cores"
->> "%PS_DETECT%" echo Write-Output "DETECTED_RAM_GB=$ramGb"
->> "%PS_DETECT%" echo Write-Output "LEGACY_GPU_WARN=$legacyWarn"
+python main.py ${TUNED_ARGS} "\$@"
+EOF
+    chmod +x "$INSTALL_DIR/run.sh"
+fi
 
-for /f "usebackq tokens=1* delims==" %%A in (`powershell -NoProfile -ExecutionPolicy Bypass -File "%PS_DETECT%"`) do (
-    set "%%A=%%B"
-)
-del "%PS_DETECT%" >nul 2>&1
+DESKTOP_ENTRY_CONTENT="[Desktop Entry]
+Name=ComfyUI (${GPU_NAME})
+Name[en_US]=ComfyUI (${GPU_NAME})
+Comment=Node-based Stable Diffusion & LLM/VLM GUI
+Exec=bash -c "$INSTALL_DIR/run.sh; exec bash"
+Icon=applications-graphics
+Terminal=true
+Type=Application
+Categories=Graphics;ArtificialIntelligence;"
 
-set "GPU_VENDOR=%DETECTED_VENDOR%"
-set "GPU_NAME=%DETECTED_GPU%"
-set "NVIDIA_CUDA_TAG=%DETECTED_CUDA_TAG%"
-set /a "VRAM_GB=%DETECTED_VRAM_MB% / 1024"
-set /a "BUILD_JOBS=%DETECTED_RAM_GB% / 3"
-if %BUILD_JOBS% LSS 1 set "BUILD_JOBS=1"
-if %BUILD_JOBS% GTR %DETECTED_CORES% set "BUILD_JOBS=%DETECTED_CORES%"
+mkdir -p "$HOME/.local/share/applications"
+echo "$DESKTOP_ENTRY_CONTENT" > "$HOME/.local/share/applications/comfyui.desktop"
 
-if /i "%GPU_VENDOR%"=="amd" if /i "%AMD_GPU_ARCH%"=="auto" (
-    set "AMD_GPU_ARCH=gfx1100"
-    echo %GPU_NAME% | findstr /i "9070" >nul && set "AMD_GPU_ARCH=gfx1201"
-    echo %GPU_NAME% | findstr /i "9060" >nul && set "AMD_GPU_ARCH=gfx1200"
-    echo %GPU_NAME% | findstr /i "8060S 8050S Halo" >nul && set "AMD_GPU_ARCH=gfx1151"
-    echo %GPU_NAME% | findstr /i "890M 880M" >nul && set "AMD_GPU_ARCH=gfx1150"
-    echo %GPU_NAME% | findstr /i "7900 W7900 W7800" >nul && set "AMD_GPU_ARCH=gfx1100"
-    echo %GPU_NAME% | findstr /i "7800 7700" >nul && set "AMD_GPU_ARCH=gfx1101"
-    echo %GPU_NAME% | findstr /i "7600 W7600 W7500" >nul && set "AMD_GPU_ARCH=gfx1102"
-    echo %GPU_NAME% | findstr /i "780M 760M 740M" >nul && set "AMD_GPU_ARCH=gfx1103"
-    echo %GPU_NAME% | findstr /i "6950 6900 6800 W6800" >nul && set "AMD_GPU_ARCH=gfx1030"
-    echo %GPU_NAME% | findstr /i "6750 6700" >nul && set "AMD_GPU_ARCH=gfx1031"
-    echo %GPU_NAME% | findstr /i "6650 6600 W6600" >nul && set "AMD_GPU_ARCH=gfx1032"
-    echo %GPU_NAME% | findstr /i "6500 6400" >nul && set "AMD_GPU_ARCH=gfx1034"
-    echo %GPU_NAME% | findstr /i "5700 5600" >nul && set "AMD_GPU_ARCH=gfx1010"
-    echo %GPU_NAME% | findstr /i "5500" >nul && set "AMD_GPU_ARCH=gfx1012"
-)
+if [ -d "$HOME/Desktop" ]; then
+    echo "$DESKTOP_ENTRY_CONTENT" > "$HOME/Desktop/ComfyUI.desktop"
+    chmod +x "$HOME/Desktop/ComfyUI.desktop"
+    gio set "$HOME/Desktop/ComfyUI.desktop" metadata::trusted true 2>/dev/null || true
+fi
 
-if /i "%GPU_VENDOR%"=="nvidia" if /i "%NVIDIA_CUDA_TAG%"=="auto" (
-    set "NVIDIA_CUDA_TAG=cu130"
-)
-
-set "EXTRA_COMFY_FLAGS="
-if /i "%GPU_VENDOR%"=="cpu" (
-    set "EXTRA_COMFY_FLAGS=--cpu"
-) else (
-    if %DETECTED_VRAM_MB% GTR 0 (
-        if %DETECTED_VRAM_MB% LEQ 6500 set "EXTRA_COMFY_FLAGS=--lowvram"
-        if %DETECTED_VRAM_MB% GEQ 15500 if %DETECTED_RAM_GB% GEQ 30 set "EXTRA_COMFY_FLAGS=--highvram"
-    )
-)
-
-echo   - Install Dir: %INSTALL_DIR%
-echo   - Python Dir : %PYTHON_DIR% (Embedded Python %PY_VER%)
-echo   - Backend    : %GPU_VENDOR%
-echo   - CPU / RAM  : %DETECTED_CPU% (%DETECTED_CORES% threads, %DETECTED_RAM_GB% GB RAM)
-echo   - GPU Model  : %GPU_NAME%
-if "%LEGACY_GPU_WARN%"=="1" (
-    echo   - Notice     : %GPU_NAME% uses legacy Kepler architecture ^(sm_30/35^), unsupported by modern CUDA PyTorch.
-    echo                  Automatically switched to CPU mode ^(pass --gpu nvidia to override^).
-)
-if /i "%GPU_VENDOR%"=="amd" echo   - AMD Target : %AMD_GPU_ARCH%
-if /i "%GPU_VENDOR%"=="nvidia" echo   - CUDA Tag   : %NVIDIA_CUDA_TAG%
-if %DETECTED_VRAM_MB% GTR 0 echo   - GPU VRAM   : %VRAM_GB% GB (%DETECTED_VRAM_MB% MB)
-echo   - Comfy Flags: --enable-manager %EXTRA_COMFY_FLAGS%
-
-echo ==============================================================================
-echo  3. Cloning or Updating ComfyUI Core (Current Folder)
-echo ==============================================================================
-set "GH_HOST=https://github.com"
-set "COMFY_REPO=%GH_HOST%/Comfy-Org/ComfyUI.git"
-set "LLAMA_REPO=%GH_HOST%/JamePeng/llama-cpp-python.git"
-
-if exist "%INSTALL_DIR%\.git" (
-    echo Updating existing ComfyUI installation at %INSTALL_DIR%...
-    git -C "%INSTALL_DIR%" pull --ff-only
-) else (
-    echo Cloning ComfyUI into %INSTALL_DIR%...
-    git clone --depth 1 "%COMFY_REPO%" "%INSTALL_DIR%"
-)
-
-cd /d "%INSTALL_DIR%"
-
-echo ==============================================================================
-echo  4. Installing or Updating PyTorch (%GPU_VENDOR%) into Embedded Python
-echo ==============================================================================
-set "AMD_HOST=https://stable.repo.amd.com/rocm"
-set "ROCM_INDEX=%AMD_HOST%/whl-next/"
-set "AMD_TORCH_INDEX=%AMD_HOST%/pytorch/whl-next/"
-set "TORCH_WHL=https://download.pytorch.org/whl"
-
-if /i "%GPU_VENDOR%"=="amd" (
-    "%PYTHON_EXE%" -m pip install --upgrade "torch[device-%AMD_GPU_ARCH%]" "torchvision[device-%AMD_GPU_ARCH%]" "torchaudio" --index-url "%ROCM_INDEX%" --extra-index-url "%AMD_TORCH_INDEX%" --no-warn-script-location
-) else if /i "%GPU_VENDOR%"=="nvidia" (
-    "%PYTHON_EXE%" -m pip install --upgrade torch torchvision torchaudio --index-url "%TORCH_WHL%/%NVIDIA_CUDA_TAG%" --no-warn-script-location
-) else (
-    "%PYTHON_EXE%" -m pip install --upgrade torch torchvision torchaudio --index-url "%TORCH_WHL%/cpu" --no-warn-script-location
-)
-
-"%PYTHON_EXE%" -m pip install --upgrade -r requirements.txt --no-warn-script-location
-"%PYTHON_EXE%" -m pip install --upgrade -r manager_requirements.txt --no-warn-script-location
-
-echo ==============================================================================
-echo  5. Checking llama-cpp-python (Skips build if already installed)
-echo ==============================================================================
-set "LLAMA_OK=0"
-if "%REBUILD_LLAMA%"=="0" (
-    "%PYTHON_EXE%" -c "import llama_cpp; from llama_cpp import Llama; print('Found existing llama-cpp-python')" >nul 2>&1 && set "LLAMA_OK=1"
-)
-
-if "%LLAMA_OK%"=="1" (
-    echo Skipping llama-cpp-python installation (already installed). Pass --rebuild-llama to force rebuild.
-) else (
-    echo Installing llama-cpp-python for %GPU_VENDOR%...
-    set "CMAKE_BUILD_PARALLEL_LEVEL=%BUILD_JOBS%"
-    set "MAX_JOBS=%BUILD_JOBS%"
-    if /i "%GPU_VENDOR%"=="nvidia" (
-        set "CUDA_WHEEL_INDEX=%GH_HOST%/JamePeng/llama-cpp-python/releases/expanded_assets/latest"
-        "%PYTHON_EXE%" -m pip install --upgrade --force-reinstall --no-cache-dir llama-cpp-python --extra-index-url "!CUDA_WHEEL_INDEX!" --no-warn-script-location || (
-            set "CMAKE_ARGS=-DGGML_CUDA=on -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF"
-            "%PYTHON_EXE%" -m pip install --upgrade --force-reinstall --no-cache-dir "llama-cpp-python @ git+%LLAMA_REPO%" --no-warn-script-location
-        )
-    ) else if /i "%GPU_VENDOR%"=="amd" (
-        set "CMAKE_ARGS=-DGGML_VULKAN=on -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF"
-        "%PYTHON_EXE%" -m pip install --upgrade --force-reinstall --no-cache-dir "llama-cpp-python @ git+%LLAMA_REPO%" --no-warn-script-location
-    ) else (
-        set "CMAKE_ARGS=-DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF"
-        "%PYTHON_EXE%" -m pip install --upgrade --force-reinstall --no-cache-dir "llama-cpp-python @ git+%LLAMA_REPO%" --no-warn-script-location
-    )
-)
-
-echo ==============================================================================
-echo  6. Installing Missing & Updating Existing Custom Nodes
-echo ==============================================================================
-if not exist "%INSTALL_DIR%\custom_nodes" mkdir "%INSTALL_DIR%\custom_nodes"
-cd /d "%INSTALL_DIR%\custom_nodes"
-
-if /i "%GPU_VENDOR%"=="amd" (
-    set "LLM_NODE=%GH_HOST%/abnajam/ComfyUI-llama-cpp_vlm-amd.git"
-) else (
-    set "LLM_NODE=%GH_HOST%/lihaoyun6/ComfyUI-llama-cpp_vlm.git"
-)
-
-set "NODES=%GH_HOST%/pixaroma/ComfyUI-Pixaroma.git %GH_HOST%/kijai/ComfyUI-KJNodes.git %GH_HOST%/cubiq/ComfyUI_essentials.git %GH_HOST%/rgthree/rgthree-comfy.git %GH_HOST%/pythongosssss/ComfyUI-Custom-Scripts.git %GH_HOST%/crystian/ComfyUI-Crystools.git %GH_HOST%/yolain/ComfyUI-Easy-Use.git %GH_HOST%/WASasquatch/was-node-suite-comfyui.git %LLM_NODE% %GH_HOST%/city96/ComfyUI-GGUF.git %GH_HOST%/ltdrdata/ComfyUI-Impact-Pack.git %GH_HOST%/ltdrdata/ComfyUI-Impact-Subpack.git %GH_HOST%/Fannovel16/comfyui_controlnet_aux.git %GH_HOST%/cubiq/ComfyUI_IPAdapter_plus.git %GH_HOST%/ssitu/ComfyUI_UltimateSDUpscale.git %GH_HOST%/Kosinkadink/ComfyUI-VideoHelperSuite.git %GH_HOST%/kijai/ComfyUI-WanVideoWrapper.git %GH_HOST%/Fannovel16/ComfyUI-Frame-Interpolation.git"
-
-for %%R in (%NODES%) do (
-    for %%F in ("%%~nR") do (
-        if exist "%%~F\.git" (
-            echo Updating %%~F...
-            git -C "%%~F" pull --ff-only >nul 2>&1
-        ) else if not exist "%%~F" (
-            echo Cloning %%~F...
-            git clone --depth 1 "%%R"
-        )
-        if exist "%%~F\requirements.txt" "%PYTHON_EXE%" -m pip install -r "%%~F\requirements.txt" --no-warn-script-location
-        if exist "%%~F\install.py" "%PYTHON_EXE%" "%%~F\install.py"
-    )
-)
-
-for /d %%D in ("%INSTALL_DIR%\custom_nodes\*") do (
-    if exist "%%~fD\.git" (
-        git -C "%%~fD" pull --ff-only >nul 2>&1
-    )
-)
-
-for %%M in (checkpoints unet loras vae clip text_encoders controlnet upscale_models embeddings LLM) do (
-    if not exist "%INSTALL_DIR%\models\%%M" mkdir "%INSTALL_DIR%\models\%%M"
-)
-
-echo ==============================================================================
-echo  7. Verifying Setup & Generating Portable run.bat + Desktop Shortcut
-echo ==============================================================================
-cd /d "%INSTALL_DIR%"
-"%PYTHON_EXE%" -c "import torch; print('PyTorch:', torch.__version__, '| CUDA/ROCm available:', torch.cuda.is_available(), '| Hardware: %GPU_NAME%')"
-
-if not exist "%BASE_DIR%\run.bat" set "RETUNE_LAUNCH=1"
-if "%RETUNE_LAUNCH%"=="1" (
-    > "%BASE_DIR%\run.bat" (
-        echo @echo off
-        echo cd /d "%%~dp0"
-        echo :: Portable ComfyUI Launcher using .\python_embeded ^(Auto-tuned for: %GPU_NAME%^)
-        echo ".\python_embeded\python.exe" -s "ComfyUI\main.py" --windows-standalone-build --enable-manager %EXTRA_COMFY_FLAGS% --listen 127.0.0.1 --port 8188 %%*
-        echo pause
-    )
-    echo Generated portable launch script: %BASE_DIR%\run.bat
-)
-
-:: Also generate a quick update.bat in the current folder
-> "%BASE_DIR%\update.bat" (
-    echo @echo off
-    echo cd /d "%%~dp0"
-    echo call "install_or_update_comfyui.bat" %%*
-)
-
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut([Environment]::GetFolderPath('Desktop') + '\ComfyUI (%GPU_NAME%).lnk'); $s.TargetPath = '%BASE_DIR%\run.bat'; $s.WorkingDirectory = '%BASE_DIR%'; $s.IconLocation = 'shell32.dll,13'; $s.Save()"
-
-echo ==============================================================================
-echo  Portable Setup Complete for %GPU_NAME%!
-echo    - Folder Layout : %BASE_DIR%\ComfyUI  and  %BASE_DIR%\python_embeded
-echo    - Launch Script : %BASE_DIR%\run.bat
-echo    - Update Script : %BASE_DIR%\update.bat
-echo    - Desktop Icon  : Double-click 'ComfyUI (%GPU_NAME%)' on your Desktop
-echo ==============================================================================
-pause
+echo ""
+echo "=============================================================================="
+echo "Automated Setup Complete for ${GPU_NAME}!"
+echo "  - Python Venv  : $($INSTALL_DIR/.venv/bin/python --version)"
+echo "  - Desktop Icon : Double-click 'ComfyUI (${GPU_NAME})' on your Desktop"
+echo "  - Start Menu   : Search 'ComfyUI'"
+echo "  - Terminal     : $INSTALL_DIR/run.sh"
+echo "  - Full Log     : $LOG_FILE"
+echo "=============================================================================="
