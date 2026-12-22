@@ -33,8 +33,8 @@ A zero-touch, hardware-aware Bash installer and management toolkit for **ComfyUI
 
 ### 1. Run the Main Installer
 ```bash
-git clone https://github.com/abnajam/comfyui-amd-rocm-installer.git
-cd comfyui-amd-rocm-installer
+git clone https://github.com/abnajam/comfyui-installer-AIO.git
+cd comfyui-installer-AIO
 bash install_or_update_comfyui.sh
 ```
 *Full logs are saved automatically to `~/comfyui_install.log`.*
