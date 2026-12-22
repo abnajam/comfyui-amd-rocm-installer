@@ -11,7 +11,7 @@ set -e
 #   - Uses native system Python (e.g., Python 3.14) and isolates AMD/CUDA wheel indexes
 #   - Locks torch/torchvision/torchaudio/triton via constraints.txt so node deps never overwrite GPU wheels
 #   - Auto-reboots & auto-resumes via one-shot systemd service if drivers/groups change
-#   - Parallel custom node cloning/updating + self-healing pip retries
+#   - Live parallel custom node cloning/updating + [N/Total] dependency progress & failure summary
 #   - Skips llama-cpp-python build if already functional (unless --rebuild-llama)
 #   - Auto-tunes VRAM flags, compile jobs, launch script, Start Menu, & Desktop icon
 #
@@ -99,20 +99,30 @@ trap 'kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true' EXIT
 # ==============================================================================
 # 0. ENSURE CORE HARDWARE DETECTION TOOLS EXIST
 # ==============================================================================
+echo ""
+echo ">>> [Step 0/7] Checking core hardware detection tools..."
 if ! command -v lspci >/dev/null 2>&1; then
+    echo "  Installing pciutils..."
     sudo apt-get update -qq && sudo apt-get install -y -qq pciutils
 fi
-command -v update-pciids >/dev/null 2>&1 && sudo update-pciids -q 2>/dev/null || true
+if command -v update-pciids >/dev/null 2>&1; then
+    echo "  Updating local PCI ID database..."
+    sudo update-pciids -q 2>/dev/null || true
+fi
 
 # ==============================================================================
 # 1. HARDWARE PROFILING & ACTUAL COMMERCIAL GPU NAME RESOLUTION
 # ==============================================================================
+echo ""
+echo ">>> [Step 1/7] Profiling CPU, RAM, and GPU hardware..."
 CPU_CORES=$(nproc 2>/dev/null || echo 4)
 CPU_NAME=$(lscpu 2>/dev/null | awk -F: '/Model name/ {print $2; exit}' | xargs || echo "CPU")
 TOTAL_RAM_GB=$(awk '/MemTotal/ {printf "%.0f", $2/1024/1024}' /proc/meminfo)
 
 RAM_SAFE_JOBS=$(( TOTAL_RAM_GB / 3 ))
-[ "$RAM_SAFE_JOBS" -lt 1 ] && RAM_SAFE_JOBS=1
+if [ "$RAM_SAFE_JOBS" -lt 1 ]; then
+    RAM_SAFE_JOBS=1
+fi
 BUILD_JOBS=$(( CPU_CORES < RAM_SAFE_JOBS ? CPU_CORES : RAM_SAFE_JOBS ))
 
 if [ "$GPU_VENDOR" == "auto" ]; then
@@ -252,7 +262,9 @@ if [ "$GPU_VENDOR" == "nvidia" ]; then
         fi
     else
         GPU_NAME=$(resolve_nvidia_name "$NV_PCI_LINE")
-        [ "$NVIDIA_CUDA_TAG" == "auto" ] && NVIDIA_CUDA_TAG="cu130"
+        if [ "$NVIDIA_CUDA_TAG" == "auto" ]; then
+            NVIDIA_CUDA_TAG="cu130"
+        fi
     fi
 elif [ "$GPU_VENDOR" == "amd" ]; then
     AMD_PCI_LINE=$(lspci -nn | grep -iE 'vga|3d|display' | grep -iE 'amd|ati|radeon' | head -n 1 || true)
@@ -262,7 +274,9 @@ elif [ "$GPU_VENDOR" == "amd" ]; then
     for vram_file in /sys/class/drm/card*/device/mem_info_vram_total; do
         if [ -f "$vram_file" ]; then
             CUR_VRAM_MB=$(( $(cat "$vram_file") / 1024 / 1024 ))
-            [ "$CUR_VRAM_MB" -gt "$VRAM_MB" ] && VRAM_MB="$CUR_VRAM_MB"
+            if [ "$CUR_VRAM_MB" -gt "$VRAM_MB" ]; then
+                VRAM_MB="$CUR_VRAM_MB"
+            fi
         fi
     done
 
@@ -329,15 +343,22 @@ echo "Detected Hardware Profile:"
 echo "  - Backend    : ${GPU_VENDOR^^}"
 echo "  - CPU        : ${CPU_NAME} (${CPU_CORES} threads, ${TOTAL_RAM_GB} GB RAM)"
 echo "  - GPU Model  : ${GPU_NAME}"
-[ "$GPU_VENDOR" == "amd" ]    && echo "  - AMD Target : ${AMD_GPU_ARCH}"
-[ "$GPU_VENDOR" == "nvidia" ] && echo "  - CUDA Tag   : ${NVIDIA_CUDA_TAG}"
-[ "$VRAM_MB" -gt 0 ]          && echo "  - GPU VRAM   : ${VRAM_GB} GB (${VRAM_MB} MB)"
+if [ "$GPU_VENDOR" == "amd" ]; then
+    echo "  - AMD Target : ${AMD_GPU_ARCH}"
+elif [ "$GPU_VENDOR" == "nvidia" ]; then
+    echo "  - CUDA Tag   : ${NVIDIA_CUDA_TAG}"
+fi
+if [ "$VRAM_MB" -gt 0 ]; then
+    echo "  - GPU VRAM   : ${VRAM_GB} GB (${VRAM_MB} MB)"
+fi
 echo "  - Build Jobs : ${BUILD_JOBS}"
 echo "=============================================================================="
 
 # ==============================================================================
 # 2. NON-INTERACTIVE SYSTEM PACKAGE INSTALLATION
 # ==============================================================================
+echo ""
+echo ">>> [Step 2/7] Checking required APT system packages..."
 REQUIRED_PKGS=(
     git git-lfs curl wget ca-certificates pciutils unzip tar
     python3 python3-venv python3-pip python3-dev python3-tk
@@ -355,13 +376,17 @@ fi
 
 MISSING_PKGS=()
 for pkg in "${REQUIRED_PKGS[@]}"; do
-    dpkg -s "$pkg" >/dev/null 2>&1 || MISSING_PKGS+=("$pkg")
+    if ! dpkg -s "$pkg" >/dev/null 2>&1; then
+        MISSING_PKGS+=("$pkg")
+    fi
 done
 
 if [ ${#MISSING_PKGS[@]} -gt 0 ]; then
-    echo "Installing missing system packages: ${MISSING_PKGS[*]}"
+    echo "  Installing ${#MISSING_PKGS[@]} missing system packages: ${MISSING_PKGS[*]}"
     sudo apt-get update -qq
-    sudo apt-get install -y -qq -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" "${MISSING_PKGS[@]}"
+    sudo apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" "${MISSING_PKGS[@]}"
+else
+    echo "  All required system packages are already installed."
 fi
 
 git lfs install >/dev/null 2>&1 || true
@@ -369,24 +394,33 @@ git lfs install >/dev/null 2>&1 || true
 # ==============================================================================
 # 3. AUTOMATIC GPU DRIVER / GROUP SETUP + ONE-SHOT AUTO-RESUME ON REBOOT
 # ==============================================================================
+echo ""
+echo ">>> [Step 3/7] Verifying GPU drivers and render/video group permissions..."
 NEEDS_REBOOT=false
 if [ "$GPU_VENDOR" == "amd" ]; then
     if ! id -nG "$USER" | grep -qw "render" || ! id -nG "$USER" | grep -qw "video"; then
+        echo "  Adding $USER to render and video groups..."
         sudo usermod -aG render,video "$USER"
         NEEDS_REBOOT=true
+    else
+        echo "  User $USER already belongs to render and video groups."
     fi
 elif [ "$GPU_VENDOR" == "nvidia" ]; then
     if ! command -v nvidia-smi >/dev/null 2>&1 && command -v ubuntu-drivers >/dev/null 2>&1; then
-        echo "Installing proprietary NVIDIA driver for ${GPU_NAME}..."
+        echo "  Installing proprietary NVIDIA driver for ${GPU_NAME}..."
         sudo ubuntu-drivers install
         NEEDS_REBOOT=true
+    else
+        echo "  NVIDIA driver already present."
     fi
 fi
 
 if [ "$NEEDS_REBOOT" = true ]; then
     mkdir -p "$(dirname "$RESUME_SERVICE")"
     ESCAPED_ARGS=""
-    [ ${#ORIG_ARGS[@]} -gt 0 ] && ESCAPED_ARGS=$(printf ' %q' "${ORIG_ARGS[@]}")
+    if [ ${#ORIG_ARGS[@]} -gt 0 ]; then
+        ESCAPED_ARGS=$(printf ' %q' "${ORIG_ARGS[@]}")
+    fi
 
     cat << EOF > "$RESUME_SERVICE"
 [Unit]
@@ -416,6 +450,8 @@ fi
 # ==============================================================================
 # 4. INSTALL OR UPDATE COMFYUI & PYTHON VENV + TORCH LOCK
 # ==============================================================================
+echo ""
+echo ">>> [Step 4/7] Setting up ComfyUI repository, Python venv, and PyTorch..."
 GH_HOST="https://github.com"
 COMFY_REPO="${GH_HOST}/Comfy-Org/ComfyUI.git"
 LLAMA_REPO="${GH_HOST}/JamePeng/llama-cpp-python.git"
@@ -429,75 +465,78 @@ NV_TORCH_INDEX="${TORCH_WHL_HOST}/${NVIDIA_CUDA_TAG}"
 CPU_TORCH_INDEX="${TORCH_WHL_HOST}/cpu"
 
 if [ -d "$INSTALL_DIR/.git" ]; then
-    echo "Updating existing ComfyUI installation..."
+    echo "  Updating existing ComfyUI installation..."
     git -C "$INSTALL_DIR" pull --ff-only
 else
-    echo "Cloning ComfyUI into $INSTALL_DIR..."
-    git clone --depth 1 "$COMFY_REPO" "$INSTALL_DIR"
+    echo "  Cloning ComfyUI into $INSTALL_DIR..."
+    git clone --depth 1 --progress "$COMFY_REPO" "$INSTALL_DIR"
 fi
 
 cd "$INSTALL_DIR"
-[ ! -d ".venv" ] && python3 -m venv .venv
+if [ ! -d ".venv" ]; then
+    echo "  Creating Python virtual environment at $INSTALL_DIR/.venv..."
+    python3 -m venv .venv
+fi
 source .venv/bin/activate
-echo "Using Python interpreter: $(python --version)"
+echo "  Using Python interpreter: $(python --version)"
+echo "  Upgrading core build tools (pip, wheel, setuptools, packaging, ninja, cmake)..."
 pip_retry --upgrade pip wheel setuptools packaging ninja cmake
 
 if [ "$GPU_VENDOR" == "amd" ]; then
-    # Install PyTorch directly from AMD's dedicated PyTorch ROCm index (without mixing PyPI)
-    pip_retry --upgrade \
-      "torch[device-${AMD_GPU_ARCH}]" \
-      "torchvision[device-${AMD_GPU_ARCH}]" \
-      "torchaudio" \
-      --index-url "$AMD_TORCH_INDEX" \
-      --extra-index-url "$ROCM_INDEX"
+    echo "  Installing AMD ROCm PyTorch wheels for ${AMD_GPU_ARCH}..."
+    pip_retry --upgrade       "torch[device-${AMD_GPU_ARCH}]"       "torchvision[device-${AMD_GPU_ARCH}]"       "torchaudio"       --index-url "$AMD_TORCH_INDEX"       --extra-index-url "$ROCM_INDEX"
 
-    pip install --upgrade "triton" \
-      --index-url "$ROCM_INDEX" \
-      --extra-index-url "$AMD_TORCH_INDEX" || echo "Warning: Optional triton wheel skipped."
+    echo "  Installing optional AMD ROCm Triton wheel..."
+    pip install --upgrade "triton"       --index-url "$ROCM_INDEX"       --extra-index-url "$AMD_TORCH_INDEX" || echo "  Warning: Optional triton wheel skipped."
 elif [ "$GPU_VENDOR" == "nvidia" ]; then
+    echo "  Installing NVIDIA CUDA (${NVIDIA_CUDA_TAG}) PyTorch wheels..."
     pip_retry --upgrade torch torchvision torchaudio --index-url "$NV_TORCH_INDEX"
 else
+    echo "  Installing CPU-only PyTorch wheels..."
     pip_retry --upgrade torch torchvision torchaudio --index-url "$CPU_TORCH_INDEX"
 fi
 
 # Lock installed GPU/CPU torch stack into constraints.txt so PyPI never replaces it
 CONSTRAINTS_FILE="$INSTALL_DIR/constraints.txt"
 pip freeze | grep -iE '^(torch|torchvision|torchaudio|triton|pytorch-triton-rocm)==' > "$CONSTRAINTS_FILE" || true
-echo "Locked PyTorch packages in $CONSTRAINTS_FILE:"
-cat "$CONSTRAINTS_FILE"
+echo "  Locked PyTorch packages in $CONSTRAINTS_FILE:"
+sed 's/^/    /' "$CONSTRAINTS_FILE"
 
+echo "  Installing ComfyUI core requirements..."
 pip_retry --upgrade -c "$CONSTRAINTS_FILE" -r requirements.txt
-[ -f "manager_requirements.txt" ] && pip_retry --upgrade -c "$CONSTRAINTS_FILE" -r manager_requirements.txt
+if [ -f "manager_requirements.txt" ]; then
+    echo "  Installing ComfyUI Manager requirements..."
+    pip_retry --upgrade -c "$CONSTRAINTS_FILE" -r manager_requirements.txt
+fi
 
 # ==============================================================================
 # 5. CHECK LLAMA-CPP-PYTHON (SKIP COMPILE IF ALREADY INSTALLED)
 # ==============================================================================
-echo "=== Checking llama-cpp-python installation ==="
-if [ "$REBUILD_LLAMA" = false ] && python -c "import llama_cpp; from llama_cpp import Llama; print('Found existing llama-cpp-python:', getattr(llama_cpp, '__version__', 'installed'))" 2>/dev/null; then
-    echo "Skipping llama-cpp-python compilation (already installed)."
+echo ""
+echo ">>> [Step 5/7] Checking / building llama-cpp-python..."
+if [ "$REBUILD_LLAMA" = false ] && python -c "import llama_cpp; from llama_cpp import Llama; print('  Found existing llama-cpp-python:', getattr(llama_cpp, '__version__', 'installed'))" 2>/dev/null; then
+    echo "  Skipping llama-cpp-python compilation (already installed)."
 else
-    echo "Building/installing llama-cpp-python (${GPU_VENDOR^^}) using ${BUILD_JOBS} parallel jobs..."
+    echo "  Building/installing llama-cpp-python (${GPU_VENDOR^^}) using ${BUILD_JOBS} parallel jobs..."
     export CMAKE_BUILD_PARALLEL_LEVEL="$BUILD_JOBS"
     export MAX_JOBS="$BUILD_JOBS"
     if [ "$GPU_VENDOR" == "amd" ]; then
-        CMAKE_ARGS="-DGGML_VULKAN=on -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF" \
-        pip_retry --upgrade --force-reinstall --no-cache-dir -c "$CONSTRAINTS_FILE" "llama-cpp-python @ git+${LLAMA_REPO}"
+        CMAKE_ARGS="-DGGML_VULKAN=on -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF"         pip_retry --upgrade --force-reinstall --no-cache-dir -c "$CONSTRAINTS_FILE" "llama-cpp-python @ git+${LLAMA_REPO}"
     elif [ "$GPU_VENDOR" == "nvidia" ]; then
         CUDA_WHEEL_INDEX="${GH_HOST}/JamePeng/llama-cpp-python/releases/expanded_assets/latest"
         if ! pip install --upgrade --force-reinstall --no-cache-dir -c "$CONSTRAINTS_FILE" llama-cpp-python --extra-index-url "$CUDA_WHEEL_INDEX" 2>/dev/null; then
-            CC=gcc-12 CXX=g++-12 \
-            CMAKE_ARGS="-DGGML_CUDA=on -DCMAKE_CUDA_HOST_COMPILER=g++-12 -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF" \
-            pip_retry --upgrade --force-reinstall --no-cache-dir -c "$CONSTRAINTS_FILE" "llama-cpp-python @ git+${LLAMA_REPO}"
+            CC=gcc-12 CXX=g++-12             CMAKE_ARGS="-DGGML_CUDA=on -DCMAKE_CUDA_HOST_COMPILER=g++-12 -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF"             pip_retry --upgrade --force-reinstall --no-cache-dir -c "$CONSTRAINTS_FILE" "llama-cpp-python @ git+${LLAMA_REPO}"
         fi
     else
-        CMAKE_ARGS="-DGGML_BLAS=ON -DGGML_BLAS_VENDOR=OpenBLAS -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF" \
-        pip_retry --upgrade --force-reinstall --no-cache-dir -c "$CONSTRAINTS_FILE" "llama-cpp-python @ git+${LLAMA_REPO}"
+        CMAKE_ARGS="-DGGML_BLAS=ON -DGGML_BLAS_VENDOR=OpenBLAS -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF"         pip_retry --upgrade --force-reinstall --no-cache-dir -c "$CONSTRAINTS_FILE" "llama-cpp-python @ git+${LLAMA_REPO}"
     fi
 fi
 
 # ==============================================================================
 # 6. PARALLEL CUSTOM NODE CLONING/UPDATING & SEQUENTIAL PIP INSTALLS
 # ==============================================================================
+echo ""
+echo ">>> [Step 6/7] Syncing custom nodes and installing node dependencies..."
 if [ "$GPU_VENDOR" == "amd" ]; then
     LLM_NODE="${GH_HOST}/abnajam/ComfyUI-llama-cpp_vlm-amd.git"
 else
@@ -529,28 +568,77 @@ mkdir -p "$INSTALL_DIR/custom_nodes"
 cd "$INSTALL_DIR/custom_nodes"
 
 echo "=== Updating existing custom nodes in parallel ==="
+UPDATE_PIDS=()
 for dir in "$INSTALL_DIR/custom_nodes"/*/; do
     if [ -d "${dir}.git" ]; then
-        git -C "$dir" pull --ff-only >/dev/null 2>&1 &
+        node_name=$(basename "$dir")
+        (
+            if output=$(GIT_TERMINAL_PROMPT=0 git -C "$dir" pull --ff-only 2>&1); then
+                summary=$(echo "$output" | tail -n 1)
+                echo "  [UPDATED] ${node_name}: ${summary}"
+            else
+                echo "  [WARN]    Failed to update ${node_name}: ${output}"
+            fi
+        ) &
+        UPDATE_PIDS+=($!)
     fi
 done
-wait
+if [ ${#UPDATE_PIDS[@]} -eq 0 ]; then
+    echo "  No existing custom nodes to update."
+else
+    wait "${UPDATE_PIDS[@]}"
+fi
 
 echo "=== Cloning missing custom nodes in parallel ==="
+CLONE_PIDS=()
 for repo in "${CUSTOM_NODES[@]}"; do
     node_dir=$(basename "$repo" .git)
     if [ ! -d "$node_dir" ]; then
-        git clone --depth 1 "$repo" >/dev/null 2>&1 &
+        (
+            echo "  [CLONING] ${node_dir}..."
+            if output=$(GIT_TERMINAL_PROMPT=0 git clone --depth 1 "$repo" 2>&1); then
+                echo "  [DONE]    Cloned ${node_dir}"
+            else
+                echo "  [WARN]    Failed to clone ${node_dir}: ${output}"
+            fi
+        ) &
+        CLONE_PIDS+=($!)
     fi
 done
-wait
+if [ ${#CLONE_PIDS[@]} -eq 0 ]; then
+    echo "  All curated custom nodes are already cloned."
+else
+    wait "${CLONE_PIDS[@]}"
+fi
 
 echo "=== Installing Python dependencies for all custom nodes ==="
 export PIP_CONSTRAINT="$CONSTRAINTS_FILE"
-for dir in "$INSTALL_DIR/custom_nodes"/*/; do
+shopt -s nullglob
+NODE_DIRS=("$INSTALL_DIR/custom_nodes"/*/)
+shopt -u nullglob
+TOTAL_NODES=${#NODE_DIRS[@]}
+CURRENT_NODE=0
+FAILED_NODE_WARNINGS=()
+
+for dir in "${NODE_DIRS[@]}"; do
     if [ -d "$dir" ]; then
-        [ -f "${dir}requirements.txt" ] && pip install --upgrade-strategy only-if-needed -c "$CONSTRAINTS_FILE" -r "${dir}requirements.txt" || true
-        [ -f "${dir}install.py" ] && python "${dir}install.py" || true
+        CURRENT_NODE=$((CURRENT_NODE + 1))
+        node_name=$(basename "$dir")
+        echo "  [${CURRENT_NODE}/${TOTAL_NODES}] Checking dependencies for ${node_name}..."
+        if [ -f "${dir}requirements.txt" ]; then
+            echo "    -> Installing requirements.txt for ${node_name}..."
+            if ! pip install --upgrade-strategy only-if-needed -c "$CONSTRAINTS_FILE" -r "${dir}requirements.txt"; then
+                echo "    [WARN] Some packages in ${node_name}/requirements.txt failed."
+                FAILED_NODE_WARNINGS+=("${node_name} (requirements.txt)")
+            fi
+        fi
+        if [ -f "${dir}install.py" ]; then
+            echo "    -> Running install.py for ${node_name}..."
+            if ! python "${dir}install.py"; then
+                echo "    [WARN] ${node_name}/install.py exited with a non-zero status."
+                FAILED_NODE_WARNINGS+=("${node_name} (install.py)")
+            fi
+        fi
     fi
 done
 unset PIP_CONSTRAINT
@@ -560,9 +648,13 @@ mkdir -p "$INSTALL_DIR/models"/{checkpoints,unet,loras,vae,clip,text_encoders,co
 # ==============================================================================
 # 7. VERIFY & GENERATE LAUNCH SCRIPT, START MENU ENTRY & DESKTOP ICON
 # ==============================================================================
+echo ""
+echo ">>> [Step 7/7] Verifying GPU acceleration and generating launchers..."
 cd "$INSTALL_DIR"
-[ -n "$EXTRA_ENV_LINES" ] && eval "$EXTRA_ENV_LINES"
-python -c "import torch; print('PyTorch:', torch.__version__, '| GPU available:', torch.cuda.is_available(), '| Hardware: ${GPU_NAME}')"
+if [ -n "$EXTRA_ENV_LINES" ]; then
+    eval "$EXTRA_ENV_LINES"
+fi
+python -c "import torch; print('  PyTorch:', torch.__version__, '| GPU available:', torch.cuda.is_available(), '| Hardware: ${GPU_NAME}')"
 
 if [ ! -f "$INSTALL_DIR/run.sh" ] || [ "$RETUNE_LAUNCH" = true ]; then
     TUNED_ARGS=$(echo "--enable-manager $VRAM_FLAG $EXTRA_COMFY_FLAGS --listen 127.0.0.1 --port 8188" | xargs)
@@ -583,7 +675,7 @@ DESKTOP_ENTRY_CONTENT="[Desktop Entry]
 Name=ComfyUI (${GPU_NAME})
 Name[en_US]=ComfyUI (${GPU_NAME})
 Comment=Node-based Stable Diffusion & LLM/VLM GUI
-Exec=bash -c \"$INSTALL_DIR/run.sh; exec bash\"
+Exec=bash -c "$INSTALL_DIR/run.sh; exec bash"
 Icon=applications-graphics
 Terminal=true
 Type=Application
@@ -598,6 +690,7 @@ if [ -d "$HOME/Desktop" ]; then
     gio set "$HOME/Desktop/ComfyUI.desktop" metadata::trusted true 2>/dev/null || true
 fi
 
+echo ""
 echo "=============================================================================="
 echo "Automated Setup Complete for ${GPU_NAME}!"
 echo "  - Python Venv  : $($INSTALL_DIR/.venv/bin/python --version)"
@@ -605,4 +698,14 @@ echo "  - Desktop Icon : Double-click 'ComfyUI (${GPU_NAME})' on your Desktop"
 echo "  - Start Menu   : Search 'ComfyUI'"
 echo "  - Terminal     : $INSTALL_DIR/run.sh"
 echo "  - Full Log     : $LOG_FILE"
+if [ ${#FAILED_NODE_WARNINGS[@]} -gt 0 ]; then
+    echo "------------------------------------------------------------------------------"
+    echo "WARNING: The following custom node steps reported non-zero exit codes:"
+    for warn_item in "${FAILED_NODE_WARNINGS[@]}"; do
+        echo "  - ${warn_item}"
+    done
+    echo "  (Check $LOG_FILE for exact pip/python error details.)"
+else
+    echo "  - Custom Nodes : All ${TOTAL_NODES} node dependency checks succeeded!"
+fi
 echo "=============================================================================="
