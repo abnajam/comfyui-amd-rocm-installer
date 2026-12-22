@@ -1,125 +1,91 @@
-# ComfyUI Zero-Touch Installer & Management Toolkit (Linux Mint / Ubuntu)
+# ComfyUI Zero-Touch Automated Installer & Toolkit (Linux Mint / Ubuntu)
 
-A collection of automated Bash scripts to install, configure, update, and maintain **ComfyUI** on **Linux Mint** and **Ubuntu**—with first-class support for **AMD Radeon GPUs (ROCm + Vulkan `llama-cpp-python`)**, **NVIDIA GPUs (CUDA)**, and **CPU-only** setups. For windows install, use the install_or_update_comfyui.bat
+A zero-touch, hardware-aware Bash installer and management toolkit for **ComfyUI** on Linux Mint and Ubuntu. Designed to run unattended from a fresh OS install while protecting GPU-specific PyTorch wheels (AMD ROCm `whl-next` / NVIDIA CUDA) and supporting native Python 3.14. For windows install, use the install_or_update_comfyui.bat
 
 ---
 
-## Included Scripts
+## Features
 
-| Script | Purpose |
+* **Commercial GPU Resolution & Auto-Tuning:** Resolves PCI IDs and Vulkan device names into readable GPU models (e.g., `AMD Radeon RX 6700`, `NVIDIA GeForce RTX 4080`), reads dedicated VRAM (ignoring smaller iGPU carve-outs), and configures optimal VRAM flags (`--lowvram`, `--highvram`) and parallel CMake build jobs (`RAM_GB / 3`).
+* **AMD RDNA 2 / RX 6700 (`gfx1031`) Ready:** Automatically exports `HSA_OVERRIDE_GFX_VERSION=10.3.0` and passes `--use-pytorch-cross-attention` for `gfx1031`–`gfx1036` GPUs, and installs the optional ROCm `triton` wheel safely.
+* **Native Python & `constraints.txt` Wheel Protection:** Uses your system's native Python (including Python 3.14), isolates AMD's `pytorch/whl-next/` index so PyPI never overrides ROCm wheels, and freezes `torch`, `torchvision`, `torchaudio`, and `triton` into `~/ComfyUI/constraints.txt` (`PIP_CONSTRAINT`).
+* **Unattended Reboot & Auto-Resume:** Adds your user to the `render` and `video` groups (or installs NVIDIA proprietary drivers), registers a one-shot `systemd` user service (`comfyui-resume-install.service`), reboots automatically, and resumes setup cleanly.
+* **Vulkan-Accelerated `llama-cpp-python`:** Builds `JamePeng/llama-cpp-python` with `-DGGML_VULKAN=on` for AMD GPUs (or CUDA/OpenBLAS for NVIDIA/CPU) and skips recompilation on subsequent updates unless `--rebuild-llama` is passed.
+* **Live Progress & Error Tracking:** Displays `[Step 0/7]`–`[Step 7/7]` progress banners, non-overlapping `[CLONING]` / `[DONE]` / `[UPDATED]` parallel node logs, `[current/total]` dependency installation counters, and a final warning summary if any node dependency fails.
+
+---
+
+## Repository Contents
+
+| File | Description |
 | :--- | :--- |
-| `install_or_update_comfyui.sh` | **Zero-touch main installer & updater.** Detects your GPU, installs system packages, configures user groups/drivers (with automatic reboot & `systemd` resume), installs backend-matched PyTorch & Triton, compiles `llama-cpp-python`, syncs custom nodes, and generates `run.sh` + Desktop/Start Menu shortcuts. |
-| `install_custom_nodes.sh` | **Interactive custom node installer.** Provides a checklist of popular ComfyUI nodes or accepts any GitHub URL, while automatically enforcing `~/ComfyUI/constraints.txt` so node dependencies never overwrite your ROCm/CUDA PyTorch wheels. |
-| `download_comfyui_models.sh` | **Resumable model downloader.** Checks free disk space before downloading, resumes interrupted transfers via `wget -c`, supports `HF_TOKEN` for gated Hugging Face models, and accepts presets, direct URLs, or batch `.txt` files. |
-| `link_external_models.sh` | **Shared model folder linker.** Generates `~/ComfyUI/extra_model_paths.yaml` pointing to an existing secondary drive or Windows/NTFS models folder without duplicating files. |
-| `comfyui_health_and_clean.sh` | **Diagnostics & cache cleanup utility.** Verifies PyTorch GPU availability, free/total VRAM, Triton, and `llama-cpp-python`, reports per-folder disk usage, and prunes `pip`, `git`, and `temp` caches with `--clean`. |
+| `install_or_update_comfyui.sh` | Main zero-touch installer & updater for ComfyUI, PyTorch, `llama-cpp-python`, custom nodes, and desktop shortcuts. |
+| `install_custom_nodes.sh` | Interactive checklist and CLI manager to add, update, or remove custom nodes while enforcing `constraints.txt`. |
+| `download_comfyui_models.sh` | Resumable (`wget -c`) model downloader with free-disk-space checks, `HF_TOKEN` support, presets, and batch `.txt` list support. |
+| `link_external_models.sh` | Generates `~/ComfyUI/extra_model_paths.yaml` to link external/shared model folders (e.g., on secondary NTFS/ext4 drives). |
+| `comfyui_health_and_clean.sh` | Verifies GPU acceleration, VRAM, Triton, and `llama-cpp-python` GPU offload, and cleans pip/temp/git caches (`--clean`). |
+| `models_list.txt` | Sample batch download file for `download_comfyui_models.sh` (SDXL, FLUX.1-dev GGUF, Qwen3-4B GGUF, Real-ESRGAN). |
+| `.github/workflows/lint.yml` | GitHub Actions CI workflow enforcing LF line endings, `bash -n` syntax checks, and `shellcheck` validation. |
 
 ---
 
 ## Quick Start
 
-### 1. Clone the Repository & Make Scripts Executable
-
+### 1. Run the Main Installer
 ```bash
-git clone https://github.com/abnajam/comfyui-installer-AIO.git
-cd comfyui-installer-AIO
-chmod +x *.sh
-```
-
-### 2. Run the Automated ComfyUI Installer
-
-```bash
+git clone https://github.com/abnajam/comfyui-amd-rocm-installer.git
+cd comfyui-amd-rocm-installer
 bash install_or_update_comfyui.sh
 ```
+*Full logs are saved automatically to `~/comfyui_install.log`.*
 
-> **Note on Reboots:** On a fresh Linux Mint/Ubuntu install, if your user is added to the `render` and `video` groups (AMD) or NVIDIA proprietary drivers are installed, the script registers a temporary one-shot `systemd` user service (`comfyui-resume-install.service`), reboots automatically, and resumes setup right where it left off. Pass `--no-auto-reboot` if you prefer to reboot manually.
-
-### 3. Launch ComfyUI
-
-* **Desktop / Start Menu:** Double-click **ComfyUI** on your Desktop or search **ComfyUI** in your Application Menu.
-* **Terminal:**
-  ```bash
-  ~/ComfyUI/run.sh
-  ```
-* Open `http://127.0.0.1:8188` in your browser.
-
----
-
-## CLI Options Reference
-
-### `install_or_update_comfyui.sh`
-
+### 2. CLI Options for `install_or_update_comfyui.sh`
 ```bash
-bash install_or_update_comfyui.sh                     # Full zero-touch auto-detect & install/update
-bash install_or_update_comfyui.sh --no-auto-reboot    # Prompt instead of rebooting automatically
+bash install_or_update_comfyui.sh                     # Full zero-touch auto-detect
+bash install_or_update_comfyui.sh --no-auto-reboot    # Prompt instead of rebooting if groups/drivers change
 bash install_or_update_comfyui.sh --gpu amd|nvidia|cpu
-bash install_or_update_comfyui.sh --arch gfx1031      # Override detected AMD GFX architecture
-bash install_or_update_comfyui.sh --cuda cu132|cu126  # Override detected NVIDIA CUDA wheel tag
-bash install_or_update_comfyui.sh --rebuild-llama     # Force recompile of llama-cpp-python
-bash install_or_update_comfyui.sh --retune-launch     # Regenerate ~/ComfyUI/run.sh flags
-```
-
-### `install_custom_nodes.sh`
-
-```bash
-bash install_custom_nodes.sh                                        # Interactive node menu
-bash install_custom_nodes.sh --all                                  # Install/update entire built-in catalog
-bash install_custom_nodes.sh --url https://github.com/user/repo.git # Install a specific custom node
-```
-
-### `download_comfyui_models.sh`
-
-```bash
-bash download_comfyui_models.sh                                              # Interactive preset & URL menu
-bash download_comfyui_models.sh --url "<HF_DIRECT_URL>" --dir checkpoints    # Download single file
-bash download_comfyui_models.sh --batch models_list.txt                      # Batch download from .txt file
-```
-
-**Batch file format (`models_list.txt`):**
-```text
-# subfolder | direct_url | optional_custom_filename
-checkpoints | https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/resolve/main/sd_xl_base_1.0.safetensors
-vae         | https://huggingface.co/madebyollin/sdxl-vae-fp16-fix/resolve/main/sdxl_vae.safetensors | sdxl_vae_fp16_fix.safetensors
-LLM         | https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf
-```
-
-For gated Hugging Face repositories, export your token first:
-```bash
-export HF_TOKEN="hf_your_token_here"
-bash download_comfyui_models.sh
-```
-
-### `link_external_models.sh`
-
-```bash
-bash link_external_models.sh "/mnt/data/comfy_models"
-```
-
-### `comfyui_health_and_clean.sh`
-
-```bash
-bash comfyui_health_and_clean.sh          # Check PyTorch GPU status, VRAM, Triton, llama-cpp, and disk usage
-bash comfyui_health_and_clean.sh --clean  # Run diagnostics + purge pip, temp, and git caches
+bash install_or_update_comfyui.sh --arch gfx1031      # Override AMD target architecture
+bash install_or_update_comfyui.sh --cuda cu132|cu126  # Override NVIDIA CUDA wheel tag
+bash install_or_update_comfyui.sh --rebuild-llama     # Force recompilation of llama-cpp-python
+bash install_or_update_comfyui.sh --retune-launch     # Regenerate ~/ComfyUI/run.sh launch flags
 ```
 
 ---
 
-## How Hardware Tuning & Wheel Protection Work
+## Managing Custom Nodes & Models
 
-1. **AMD RDNA 1 / RDNA 2 / RDNA 3 Auto-Tuning:**
-   * Detects exact `gfx` targets via `rocminfo` and PCI IDs (e.g., `gfx1031` for **AMD Radeon RX 6700 / 6700 XT / 6750 XT**).
-   * Automatically exports `HSA_OVERRIDE_GFX_VERSION=10.3.0` and appends `--use-pytorch-cross-attention` inside `~/ComfyUI/run.sh` for RDNA 2 targets (`gfx1031`–`gfx1036`).
-   * Builds `llama-cpp-python` with `-DGGML_VULKAN=on` for hardware-accelerated local LLM/VLM inference alongside ROCm image/video generation.
-2. **PyTorch Wheel Isolation (`constraints.txt`):**
-   * Installs PyTorch directly from AMD's ROCm index (`stable.repo.amd.com/rocm/pytorch/whl-next/`) or PyTorch's CUDA index without falling back to CPU PyPI wheels.
-   * Freezes `torch`, `torchvision`, `torchaudio`, and `triton` into `~/ComfyUI/constraints.txt` and enforces `PIP_CONSTRAINT` during all custom node `requirements.txt` and `install.py` executions.
-3. **RAM-Safe Parallel Compilation:**
-   * Caps CMake parallel build jobs (`CMAKE_BUILD_PARALLEL_LEVEL` / `MAX_JOBS`) based on `RAM_GB / 3` so compiling on 16 GB RAM machines never triggers out-of-memory kills.
+### Add or Update Custom Nodes Safely
+```bash
+bash install_custom_nodes.sh
+```
+Automatically enforces `~/ComfyUI/constraints.txt` (`PIP_CONSTRAINT`) so third-party node requirements never overwrite your ROCm or CUDA PyTorch installation.
+
+### Link Existing Models on Another Drive
+```bash
+bash link_external_models.sh "/mnt/Data-HDD/Abdullah/comfy models/models"
+```
+
+### Download Models (Interactive, Single URL, or Batch List)
+```bash
+# Interactive menu
+bash download_comfyui_models.sh
+
+# Batch download from models_list.txt
+bash download_comfyui_models.sh --batch models_list.txt
+
+# Gated Hugging Face models (e.g., FLUX.1-dev VAE)
+HF_TOKEN="hf_your_token_here" bash download_comfyui_models.sh --batch models_list.txt
+```
+
+### Verify Health & Reclaim Disk Space
+```bash
+bash comfyui_health_and_clean.sh          # Check PyTorch GPU, Triton, and Vulkan llama-cpp-python
+bash comfyui_health_and_clean.sh --clean  # Prune pip, temp, and git caches
+```
 
 ---
 
 ## Troubleshooting
 
-* **Full Setup Log:** Every run of `install_or_update_comfyui.sh` logs complete output to `~/comfyui_install.log`.
-* **Verify GPU & Triton Status:** Run `bash comfyui_health_and_clean.sh` to confirm `GPU Available: True`, detected VRAM, and installed `triton` / `llama-cpp-python` versions.
-* **Custom ComfyUI Path:** All helper scripts default to `~/ComfyUI` and respect `export COMFYUI_DIR="/custom/path"` if you install elsewhere.
+* **Dual-Boot Windows NTFS Drives Mounting Read-Only:** Disable **Fast Startup** in Windows (*Control Panel → Power Options → Choose what the power buttons do → uncheck "Turn on fast startup"*), otherwise Windows leaves NTFS volumes marked dirty.
+* **Custom Node Dependency Warnings:** If the final summary lists a node warning, inspect `~/comfyui_install.log` and re-run that node's `requirements.txt` manually inside `~/ComfyUI/.venv` with `-c ~/ComfyUI/constraints.txt`.
