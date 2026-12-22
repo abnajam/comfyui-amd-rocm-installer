@@ -1,0 +1,31 @@
+# ==============================================================================
+# ComfyUI Batch Model Download List (for download_comfyui_models.sh)
+#
+# Format:
+#   subfolder | direct_download_url | optional_custom_filename
+#
+# Usage:
+#   bash download_comfyui_models.sh --batch models_list.txt
+#
+# Tips:
+#   - Lines starting with # are ignored (uncomment any model below to download).
+#   - Sized for 10 GB VRAM (e.g., AMD RX 6700) & 120-128 GB SSD setups.
+#   - For gated Hugging Face repos (like FLUX.1-dev), run:
+#       export HF_TOKEN="hf_your_token_here"
+# ==============================================================================
+
+# --- SDXL Base + fp16-fix VAE (~7.2 GB total) ---
+checkpoints | https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/resolve/main/sd_xl_base_1.0.safetensors
+vae         | https://huggingface.co/madebyollin/sdxl-vae-fp16-fix/resolve/main/sdxl_vae.safetensors | sdxl_vae_fp16_fix.safetensors
+
+# --- FLUX.1-dev Q4_K_S GGUF + Text Encoders & VAE (~12.1 GB total) ---
+unet          | https://huggingface.co/city96/FLUX.1-dev-gguf/resolve/main/flux1-dev-Q4_K_S.gguf
+clip          | https://huggingface.co/comfyanonymous/flux_text_encoders/resolve/main/clip_l.safetensors
+clip          | https://huggingface.co/comfyanonymous/flux_text_encoders/resolve/main/t5xxl_fp8_e4m3fn.safetensors
+# vae         | https://huggingface.co/black-forest-labs/FLUX.1-dev/resolve/main/ae.safetensors | flux_ae.safetensors
+
+# --- Local LLM (Qwen3-4B Instruct GGUF for ComfyUI-llama-cpp_vlm) (~2.5 GB) ---
+LLM | https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf
+
+# --- Upscalers (~67 MB) ---
+upscale_models | https://huggingface.co/ai-forever/Real-ESRGAN/resolve/main/RealESRGAN_x4.pth
