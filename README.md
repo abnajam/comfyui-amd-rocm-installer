@@ -1,6 +1,6 @@
 # ComfyUI Zero-Touch Installer & Management Toolkit (Linux Mint / Ubuntu)
 
-A collection of automated Bash scripts to install, configure, update, and maintain **ComfyUI** on **Linux Mint** and **Ubuntu**—with first-class support for **AMD Radeon GPUs (ROCm + Vulkan `llama-cpp-python`)**, **NVIDIA GPUs (CUDA)**, and **CPU-only** setups. For windows install, use the install_comfyui_rocm.bat
+A collection of automated Bash scripts to install, configure, update, and maintain **ComfyUI** on **Linux Mint** and **Ubuntu**—with first-class support for **AMD Radeon GPUs (ROCm + Vulkan `llama-cpp-python`)**, **NVIDIA GPUs (CUDA)**, and **CPU-only** setups. For windows install, use the install_or_update_comfyui.bat
 
 ---
 
