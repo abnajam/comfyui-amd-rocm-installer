@@ -6,10 +6,14 @@ title ComfyUI Automated Installer ^& Updater (Windows 11 - python_embeded)
 :: ComfyUI Automated Installer & Updater (Windows 11 - Portable python_embeded)
 ::
 :: Features:
-::   - Downloads & configures Python 3.12.8 Embeddable in %~dp0python_embeded
+::   - Downloads & configures Python 3.12 Embeddable in %~dp0ComfyUI\python_embeded
+::     (Uses official Python 3.12.10 Windows embeddable zip, the latest official
+::      3.12 Windows binary build on python.org, as 3.12.11–3.12.16 are source-only)
 ::   - Bootstraps pip, site-packages, and Python C headers/libs (for C extensions)
 ::   - Installs/updates ComfyUI in %~dp0ComfyUI
 ::   - Auto-detects NVIDIA (with legacy Kepler GPU check), AMD, or CPU-only
+::   - Preserves existing ROCm/CUDA PyTorch builds so custom nodes or re-runs never
+::     overwrite them with CPU PyTorch (unless --reinstall-torch is passed)
 ::   - Tunes ComfyUI launch flags automatically from detected GPU, VRAM, and RAM
 ::   - Enforces numpy<=2.3.2 constraint and unified single-pass dependency install
 ::   - Replaces onnxruntime-gpu with CPU onnxruntime automatically in CPU mode
@@ -18,10 +22,10 @@ title ComfyUI Automated Installer ^& Updater (Windows 11 - python_embeded)
 ::   - Generates run.bat, update.bat, and a Windows Desktop shortcut
 ::
 :: Directory Layout Created Where You Run This Script:
-::   .\ComfyUI\          <- ComfyUI core, custom_nodes, and models
-::   .\python_embeded\   <- Standalone Python 3.12.8 + PyTorch + packages
-::   .\run.bat           <- Portable launcher (.\python_embeded\python.exe -s ComfyUI\main.py)
-::   .\update.bat        <- Quick updater shortcut
+::   .\ComfyUI\                  <- ComfyUI core, custom_nodes, and models
+::   .\ComfyUI\python_embeded\   <- Standalone Python 3.12 + PyTorch + packages
+::   .\ComfyUI\run.bat           <- Portable launcher (.\python_embeded\python.exe -s main.py)
+::   .\ComfyUI\update.bat        <- Quick updater shortcut
 ::
 :: Usage:
 ::   install_or_update_comfyui.bat                     (Full auto-detect)
@@ -30,6 +34,7 @@ title ComfyUI Automated Installer ^& Updater (Windows 11 - python_embeded)
 ::   install_or_update_comfyui.bat --gpu cpu           (Force CPU-only)
 ::   install_or_update_comfyui.bat --arch gfx1100      (Override AMD gfx target)
 ::   install_or_update_comfyui.bat --cuda cu132        (Override CUDA tag: cu132/cu130/cu126)
+::   install_or_update_comfyui.bat --reinstall-torch   (Force reinstall/upgrade PyTorch)
 ::   install_or_update_comfyui.bat --rebuild-llama     (Force recompile llama.cpp)
 ::   install_or_update_comfyui.bat --retune-launch     (Regenerate run.bat)
 :: ==============================================================================
@@ -37,18 +42,21 @@ title ComfyUI Automated Installer ^& Updater (Windows 11 - python_embeded)
 set "BASE_DIR=%~dp0"
 if "%BASE_DIR:~-1%"=="\" set "BASE_DIR=%BASE_DIR:~0,-1%"
 set "INSTALL_DIR=%BASE_DIR%\ComfyUI"
-set "PY_DIR=%BASE_DIR%\python_embeded"
+set "PY_DIR=%INSTALL_DIR%\python_embeded"
 set "PY_EXE=%PY_DIR%\python.exe"
-set "PY_VER=3.12.8"
+:: Python 3.12.16 is source-only; 3.12.10 is the latest official Windows binary/embeddable release
+set "PY_VER=3.12.10"
 
 set "GPU_VENDOR=auto"
 set "AMD_GPU_ARCH=auto"
 set "NVIDIA_CUDA_TAG=auto"
+set "REINSTALL_TORCH=0"
 set "REBUILD_LLAMA=0"
 set "RETUNE_LAUNCH=0"
 
 :parse_args
 if "%~1"=="" goto :args_done
+if /i "%~1"=="--reinstall-torch" (set "REINSTALL_TORCH=1" & shift & goto :parse_args)
 if /i "%~1"=="--rebuild-llama" (set "REBUILD_LLAMA=1" & shift & goto :parse_args)
 if /i "%~1"=="--retune-launch" (set "RETUNE_LAUNCH=1" & shift & goto :parse_args)
 if /i "%~1"=="--gpu" (set "GPU_VENDOR=%~2" & shift & shift & goto :parse_args)
@@ -59,7 +67,7 @@ exit /b 1
 :args_done
 
 echo ==============================================================================
-echo  1. Checking Core Tools (Git, CMake, FFmpeg) ^& Setting Up python_embeded
+echo  1. Checking Core Tools (Git, CMake, FFmpeg)
 echo ==============================================================================
 
 for /f "tokens=2*" %%A in ('reg query "HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment" /v Path 2^>nul') do set "SYS_PATH=%%B"
@@ -85,59 +93,6 @@ where ffmpeg >nul 2>&1 || (
 for /f "tokens=2*" %%A in ('reg query "HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment" /v Path 2^>nul') do set "SYS_PATH=%%B"
 for /f "tokens=2*" %%A in ('reg query "HKCU\Environment" /v Path 2^>nul') do set "USR_PATH=%%B"
 set "PATH=%PY_DIR%;%PY_DIR%\Scripts;%SYS_PATH%;%USR_PATH%;C:\Program Files\Git\cmd;C:\Program Files\CMake\bin;%PATH%"
-
-if not exist "%PY_EXE%" (
-    echo Downloading Python %PY_VER% Embeddable into %PY_DIR%...
-    if not exist "%PY_DIR%" mkdir "%PY_DIR%"
-    set "PY_ZIP=%TEMP%\python-%PY_VER%-embed-amd64.zip"
-    set "PY_URL=https://www.python.org/ftp/python/%PY_VER%/python-%PY_VER%-embed-amd64.zip"
-    curl -L -sS "!PY_URL!" -o "!PY_ZIP!"
-    if errorlevel 1 (
-        echo ERROR: Failed to download python-%PY_VER%-embed-amd64.zip.
-        exit /b 1
-    )
-    tar -xf "!PY_ZIP!" -C "%PY_DIR%"
-    del "!PY_ZIP!" >nul 2>&1
-) else (
-    echo Reusing existing python_embeded at %PY_DIR%...
-)
-
-:: Configure python312._pth to enable site-packages and relative ComfyUI imports
-for %%F in ("%PY_DIR%\python*._pth") do (
-    findstr /c:"../ComfyUI" "%%~fF" >nul 2>&1 || (
-        echo Configuring %%~nxF for site-packages and ComfyUI...
-        powershell -NoProfile -Command "$p='%%~fF'; $c=(Get-Content $p) -replace '^#import site','import site'; if ($c -notcontains '../ComfyUI') { $c = @('../ComfyUI') + $c }; Set-Content -Path $p -Value $c"
-    )
-)
-
-:: Install Python C headers & libs (include/ and libs/) from NuGet package so C extensions like llama-cpp-python can compile
-if not exist "%PY_DIR%\include\Python.h" (
-    echo Fetching Python %PY_VER% C headers and libraries for C++ builds...
-    set "PY_NUGET=%TEMP%\python.%PY_VER%.nupkg.zip"
-    set "PY_NUGET_DIR=%TEMP%\py_nuget_extract"
-    set "NUGET_URL=https://www.nuget.org/api/v2/package/python/%PY_VER%"
-    curl -L -sS "!NUGET_URL!" -o "!PY_NUGET!"
-    if exist "!PY_NUGET!" (
-        if exist "!PY_NUGET_DIR!" rmdir /s /q "!PY_NUGET_DIR!"
-        mkdir "!PY_NUGET_DIR!"
-        tar -xf "!PY_NUGET!" -C "!PY_NUGET_DIR!" >nul 2>&1
-        if exist "!PY_NUGET_DIR!\tools\include" xcopy /E /I /Y /Q "!PY_NUGET_DIR!\tools\include" "%PY_DIR%\include\" >nul
-        if exist "!PY_NUGET_DIR!\tools\libs" xcopy /E /I /Y /Q "!PY_NUGET_DIR!\tools\libs" "%PY_DIR%\libs\" >nul
-        rmdir /s /q "!PY_NUGET_DIR!" >nul 2>&1
-        del "!PY_NUGET!" >nul 2>&1
-    )
-)
-
-:: Bootstrap pip in python_embeded if missing
-"%PY_EXE%" -m pip --version >nul 2>&1
-if errorlevel 1 (
-    echo Bootstrapping pip into python_embeded...
-    set "GET_PIP=%TEMP%\get-pip.py"
-    set "PIP_URL=https://bootstrap.pypa.io/get-pip.py"
-    curl -L -sS "!PIP_URL!" -o "!GET_PIP!"
-    "%PY_EXE%" "!GET_PIP!" --no-warn-script-location
-    del "!GET_PIP!" >nul 2>&1
-)
 
 echo ==============================================================================
 echo  2. Profiling Hardware (CPU, RAM, GPU Model, VRAM)
@@ -300,7 +255,7 @@ if %DETECTED_VRAM_MB% GTR 0 echo   - GPU VRAM   : %VRAM_GB% GB (%DETECTED_VRAM_M
 echo   - Comfy Flags: --enable-manager %EXTRA_COMFY_FLAGS%
 
 echo ==============================================================================
-echo  3. Cloning or Updating ComfyUI Core
+echo  3. Cloning or Updating ComfyUI Core ^& Setting Up ComfyUI\python_embeded
 echo ==============================================================================
 set "GH_HOST=https://github.com"
 set "COMFY_REPO=%GH_HOST%/Comfy-Org/ComfyUI.git"
@@ -315,6 +270,59 @@ if exist "%INSTALL_DIR%\.git" (
     git clone --depth 1 "%COMFY_REPO%" "%INSTALL_DIR%"
 )
 
+if not exist "%PY_EXE%" (
+    echo Downloading Python %PY_VER% Embeddable ^(latest official 3.12 Windows binary^) into %PY_DIR%...
+    if not exist "%PY_DIR%" mkdir "%PY_DIR%"
+    set "PY_ZIP=%TEMP%\python-%PY_VER%-embed-amd64.zip"
+    set "PY_URL=https://www.python.org/ftp/python/%PY_VER%/python-%PY_VER%-embed-amd64.zip"
+    curl -f -L -sS "!PY_URL!" -o "!PY_ZIP!"
+    if errorlevel 1 (
+        echo ERROR: Failed to download python-%PY_VER%-embed-amd64.zip.
+        exit /b 1
+    )
+    tar -xf "!PY_ZIP!" -C "%PY_DIR%"
+    del "!PY_ZIP!" >nul 2>&1
+) else (
+    echo Reusing existing python_embeded at %PY_DIR%...
+)
+
+:: Configure python312._pth to enable site-packages and parent ComfyUI imports (..)
+for %%F in ("%PY_DIR%\python*._pth") do (
+    findstr /x /c:".." "%%~fF" >nul 2>&1 || (
+        echo Configuring %%~nxF for site-packages and ComfyUI...
+        powershell -NoProfile -Command "$p='%%~fF'; $c=(Get-Content $p) -replace '^#import site','import site'; if ($c -notcontains '..') { $c = @('..') + $c }; Set-Content -Path $p -Value $c"
+    )
+)
+
+:: Install Python C headers & libs (include/ and libs/) from NuGet package so C extensions like llama-cpp-python can compile
+if not exist "%PY_DIR%\include\Python.h" (
+    echo Fetching Python %PY_VER% C headers and libraries for C++ builds...
+    set "PY_NUGET=%TEMP%\python.%PY_VER%.nupkg.zip"
+    set "PY_NUGET_DIR=%TEMP%\py_nuget_extract"
+    set "NUGET_URL=https://www.nuget.org/api/v2/package/python/%PY_VER%"
+    curl -f -L -sS "!NUGET_URL!" -o "!PY_NUGET!"
+    if exist "!PY_NUGET!" (
+        if exist "!PY_NUGET_DIR!" rmdir /s /q "!PY_NUGET_DIR!"
+        mkdir "!PY_NUGET_DIR!"
+        tar -xf "!PY_NUGET!" -C "!PY_NUGET_DIR!" >nul 2>&1
+        if exist "!PY_NUGET_DIR!\tools\include" xcopy /E /I /Y /Q "!PY_NUGET_DIR!\tools\include" "%PY_DIR%\include\" >nul
+        if exist "!PY_NUGET_DIR!\tools\libs" xcopy /E /I /Y /Q "!PY_NUGET_DIR!\tools\libs" "%PY_DIR%\libs\" >nul
+        rmdir /s /q "!PY_NUGET_DIR!" >nul 2>&1
+        del "!PY_NUGET!" >nul 2>&1
+    )
+)
+
+:: Bootstrap pip in python_embeded if missing
+"%PY_EXE%" -m pip --version >nul 2>&1
+if errorlevel 1 (
+    echo Bootstrapping pip into python_embeded...
+    set "GET_PIP=%TEMP%\get-pip.py"
+    set "PIP_URL=https://bootstrap.pypa.io/get-pip.py"
+    curl -f -L -sS "!PIP_URL!" -o "!GET_PIP!"
+    "%PY_EXE%" "!GET_PIP!" --no-warn-script-location
+    del "!GET_PIP!" >nul 2>&1
+)
+
 cd /d "%INSTALL_DIR%"
 
 :: Pin NumPy <= 2.3.2 so llama-cpp-python and custom nodes never conflict or ping-pong
@@ -325,7 +333,7 @@ cd /d "%INSTALL_DIR%"
 "%PY_EXE%" -m pip install --no-warn-script-location --upgrade pip wheel setuptools packaging ninja cmake
 
 echo ==============================================================================
-echo  4. Installing or Updating PyTorch (%GPU_VENDOR%) into python_embeded
+echo  4. Checking ^& Installing PyTorch (%GPU_VENDOR%) into ComfyUI\python_embeded
 echo ==============================================================================
 set "ROCM_SUB=stable.repo"
 set "ROCM_DOM=amd.com"
@@ -335,14 +343,41 @@ set "AMD_TORCH_INDEX=%AMD_HOST%/pytorch/whl-next/"
 set "TORCH_SUB=download"
 set "TORCH_WHL=https://%TORCH_SUB%.pytorch.org/whl"
 
-if /i "%GPU_VENDOR%"=="amd" (
-    "%PY_EXE%" -m pip install --no-warn-script-location --upgrade "torch[device-%AMD_GPU_ARCH%]" "torchvision[device-%AMD_GPU_ARCH%]" "torchaudio" -c "%INSTALL_DIR%\constraints.txt" --index-url "%ROCM_INDEX%" --extra-index-url "%AMD_TORCH_INDEX%"
-) else if /i "%GPU_VENDOR%"=="nvidia" (
-    "%PY_EXE%" -m pip install --no-warn-script-location --upgrade torch torchvision torchaudio -c "%INSTALL_DIR%\constraints.txt" --index-url "%TORCH_WHL%/%NVIDIA_CUDA_TAG%"
-) else (
-    "%PY_EXE%" -m pip install --no-warn-script-location --upgrade torch torchvision torchaudio -c "%INSTALL_DIR%\constraints.txt" --index-url "%TORCH_WHL%/cpu"
-    "%PY_EXE%" -m pip install --no-warn-script-location --upgrade onnxruntime -c "%INSTALL_DIR%\constraints.txt"
+:: Check if a GPU-accelerated PyTorch (ROCm/HIP or CUDA) is already installed
+set "EXISTING_TORCH_TYPE=none"
+set "EXISTING_TORCH_VER="
+for /f "usebackq tokens=1,2 delims=|" %%A in (`"%PY_EXE%" -c "import torch; v=torch.__version__; hip=getattr(torch.version,'hip',None); cuda=getattr(torch.version,'cuda',None); t='rocm' if (hip or 'rocm' in v) else ('cuda' if (cuda or '+cu' in v) else 'cpu'); print(t+'|'+v)" 2^>nul`) do (
+    set "EXISTING_TORCH_TYPE=%%A"
+    set "EXISTING_TORCH_VER=%%B"
 )
+
+set "SKIP_TORCH_INSTALL=0"
+if "%REINSTALL_TORCH%"=="0" (
+    if /i "%EXISTING_TORCH_TYPE%"=="rocm" (
+        echo Found existing PyTorch ROCm ^(%EXISTING_TORCH_VER%^) -- skipping PyTorch download so ROCm build is preserved.
+        echo ^(Pass --reinstall-torch to force reinstall/upgrade.^)
+        set "SKIP_TORCH_INSTALL=1"
+    ) else if /i "%EXISTING_TORCH_TYPE%"=="cuda" (
+        echo Found existing PyTorch CUDA ^(%EXISTING_TORCH_VER%^) -- skipping PyTorch download so CUDA build is preserved.
+        echo ^(Pass --reinstall-torch to force reinstall/upgrade.^)
+        set "SKIP_TORCH_INSTALL=1"
+    )
+)
+
+if "%SKIP_TORCH_INSTALL%"=="0" (
+    if /i "%GPU_VENDOR%"=="amd" (
+        "%PY_EXE%" -m pip install --no-warn-script-location --upgrade "torch[device-%AMD_GPU_ARCH%]" "torchvision[device-%AMD_GPU_ARCH%]" "torchaudio" -c "%INSTALL_DIR%\constraints.txt" --index-url "%ROCM_INDEX%"
+    ) else if /i "%GPU_VENDOR%"=="nvidia" (
+        "%PY_EXE%" -m pip install --no-warn-script-location --upgrade torch torchvision torchaudio -c "%INSTALL_DIR%\constraints.txt" --index-url "%TORCH_WHL%/%NVIDIA_CUDA_TAG%"
+    ) else (
+        "%PY_EXE%" -m pip install --no-warn-script-location --upgrade torch torchvision torchaudio -c "%INSTALL_DIR%\constraints.txt" --index-url "%TORCH_WHL%/cpu"
+        "%PY_EXE%" -m pip install --no-warn-script-location --upgrade onnxruntime -c "%INSTALL_DIR%\constraints.txt"
+    )
+)
+
+:: Lock currently installed torch/torchvision/torchaudio versions into constraints.txt
+:: so requirements.txt or custom nodes can NEVER replace ROCm/CUDA PyTorch with CPU PyTorch!
+"%PY_EXE%" -c "import importlib.metadata as m; pkgs=['torch','torchvision','torchaudio']; lines=['numpy<=2.3.2,>=1.26.4']+[f'{p}=={m.version(p)}' for p in pkgs if p in {d.metadata['Name'].lower() for d in m.distributions()}]; open(r'%INSTALL_DIR%\constraints.txt','w').write('\n'.join(lines)+'\n'); print('Locked constraints:', ', '.join(lines))"
 
 "%PY_EXE%" -m pip install --no-warn-script-location --upgrade -r requirements.txt -c "%INSTALL_DIR%\constraints.txt"
 "%PY_EXE%" -m pip install --no-warn-script-location --upgrade -r manager_requirements.txt -c "%INSTALL_DIR%\constraints.txt"
@@ -444,12 +479,12 @@ echo ===========================================================================
 cd /d "%INSTALL_DIR%"
 "%PY_EXE%" -c "import torch; print('PyTorch:', torch.__version__, '| CUDA/ROCm available:', torch.cuda.is_available(), '| Hardware: %GPU_NAME%')"
 
-if not exist "%BASE_DIR%\run.bat" set "RETUNE_LAUNCH=1"
+if not exist "%INSTALL_DIR%\run.bat" set "RETUNE_LAUNCH=1"
 if not "%RETUNE_LAUNCH%"=="1" goto :skip_run_bat
 
-> "%BASE_DIR%\run.bat" (
+> "%INSTALL_DIR%\run.bat" (
     echo @echo off
-    echo title ComfyUI Portable - !DETECTED_CPU! ^(%DETECTED_RAM_GB%GB RAM - %GPU_VENDOR%^)
+    echo title ComfyUI - !DETECTED_CPU! ^(%DETECTED_RAM_GB%GB RAM - %GPU_VENDOR%^)
     echo cd /d "%%~dp0"
     echo set "PATH=%%~dp0python_embeded;%%~dp0python_embeded\Scripts;%%PATH%%"
     if /i "%GPU_VENDOR%"=="cpu" (
@@ -463,8 +498,8 @@ if not "%RETUNE_LAUNCH%"=="1" goto :skip_run_bat
         echo set "CUDA_VISIBLE_DEVICES="
         echo.
         echo :: 3. OpenVINO disk caching ^& space-safe temp paths
-        echo set "OV_CACHE_DIR=%%~dp0ComfyUI\ov_cache"
-        echo set "OV_TMP_DIR=%%~dp0ComfyUI\ov_tmp"
+        echo set "OV_CACHE_DIR=%%~dp0ov_cache"
+        echo set "OV_TMP_DIR=%%~dp0ov_tmp"
         echo if not exist "%%OV_CACHE_DIR%%" mkdir "%%OV_CACHE_DIR%%"
         echo if not exist "%%OV_TMP_DIR%%" mkdir "%%OV_TMP_DIR%%"
         echo set "TEMP=%%OV_TMP_DIR%%"
@@ -482,7 +517,7 @@ if not "%RETUNE_LAUNCH%"=="1" goto :skip_run_bat
         echo ^)
         echo.
         echo echo Starting ComfyUI ^(CPU / OpenVINO Mode^)...
-        echo .\python_embeded\python.exe -s ComfyUI\main.py --enable-manager %EXTRA_COMFY_FLAGS% --auto-launch --listen 127.0.0.1 --port 8188 %%*
+        echo .\python_embeded\python.exe -s main.py --enable-manager %EXTRA_COMFY_FLAGS% --auto-launch --listen 127.0.0.1 --port 8188 %%*
     ) else if /i "%GPU_VENDOR%"=="amd" (
         echo.
         echo :: AMD ROCm / MIOpen tuning for %GPU_NAME% ^(%AMD_GPU_ARCH%^)
@@ -490,33 +525,33 @@ if not "%RETUNE_LAUNCH%"=="1" goto :skip_run_bat
         echo set MIOPEN_LOG_LEVEL=3
         echo.
         echo echo Starting ComfyUI ^(!GPU_NAME! - %AMD_GPU_ARCH% / %VRAM_GB%GB VRAM^)...
-        echo .\python_embeded\python.exe -s ComfyUI\main.py --enable-manager %EXTRA_COMFY_FLAGS% --auto-launch --listen 127.0.0.1 --port 8188 %%*
+        echo .\python_embeded\python.exe -s main.py --enable-manager %EXTRA_COMFY_FLAGS% --auto-launch --listen 127.0.0.1 --port 8188 %%*
     ) else (
         echo.
         echo echo Starting ComfyUI ^(!GPU_NAME! - %GPU_VENDOR% / %VRAM_GB%GB VRAM^)...
-        echo .\python_embeded\python.exe -s ComfyUI\main.py --enable-manager %EXTRA_COMFY_FLAGS% --auto-launch --listen 127.0.0.1 --port 8188 %%*
+        echo .\python_embeded\python.exe -s main.py --enable-manager %EXTRA_COMFY_FLAGS% --auto-launch --listen 127.0.0.1 --port 8188 %%*
     )
     echo.
     echo pause
 )
-echo Generated hardware-tuned launch script: %BASE_DIR%\run.bat
+echo Generated hardware-tuned launch script: %INSTALL_DIR%\run.bat
 
 :skip_run_bat
-:: Generate update.bat in the root portable folder
-> "%BASE_DIR%\update.bat" (
+:: Generate update.bat inside ComfyUI
+> "%INSTALL_DIR%\update.bat" (
     echo @echo off
-    echo cd /d "%%~dp0"
+    echo cd /d "%%~dp0.."
     echo call "%~nx0" %%*
 )
 
-:: Create Desktop shortcut pointing to root portable run.bat
+:: Create Desktop shortcut pointing to ComfyUI\run.bat
 set "VBS_LNK=%TEMP%\make_comfy_lnk.vbs"
 > "%VBS_LNK%" (
     echo Set ws = CreateObject("WScript.Shell"^)
     echo desktop = ws.SpecialFolders("Desktop"^)
     echo Set s = ws.CreateShortcut(desktop ^& "\ComfyUI (!GPU_NAME!).lnk"^)
-    echo s.TargetPath = "%BASE_DIR%\run.bat"
-    echo s.WorkingDirectory = "%BASE_DIR%"
+    echo s.TargetPath = "%INSTALL_DIR%\run.bat"
+    echo s.WorkingDirectory = "%INSTALL_DIR%"
     echo s.IconLocation = "shell32.dll,13"
     echo s.Save
 )
@@ -526,8 +561,8 @@ del "%VBS_LNK%" >nul 2>&1
 echo ==============================================================================
 echo  Setup Complete for !GPU_NAME!!
 echo    - Folder Layout : %INSTALL_DIR%  and  %PY_DIR%
-echo    - Launch Script : %BASE_DIR%\run.bat
-echo    - Update Script : %BASE_DIR%\update.bat
+echo    - Launch Script : %INSTALL_DIR%\run.bat
+echo    - Update Script : %INSTALL_DIR%\update.bat
 echo    - Desktop Icon  : Double-click 'ComfyUI (!GPU_NAME!)' on your Desktop
 echo ==============================================================================
 pause
