@@ -21,8 +21,8 @@ A collection of automated Bash scripts to install, configure, update, and mainta
 ### 1. Clone the Repository & Make Scripts Executable
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/YOUR_REPO_NAME.git
-cd YOUR_REPO_NAME
+git clone https://github.com/abnajam/comfyui-installer-AIO.git
+cd comfyui-installer-AIO
 chmod +x *.sh
 ```
 
