@@ -10,7 +10,7 @@ title ComfyUI Automated Installer ^& Updater (Windows 11 - python_embeded)
 ::   - Bootstraps pip, site-packages, and Python C headers/libs (for C extensions)
 ::   - Installs/updates ComfyUI in %~dp0ComfyUI
 ::   - Auto-detects NVIDIA (with legacy Kepler GPU check), AMD, or CPU-only
-::   - Displays actual commercial GPU names (e.g., RX 6700 XT, RTX 3080, GT 740)
+::   - Tunes ComfyUI launch flags automatically from detected GPU, VRAM, and RAM
 ::   - Enforces numpy<=2.3.2 constraint and unified single-pass dependency install
 ::   - Replaces onnxruntime-gpu with CPU onnxruntime automatically in CPU mode
 ::   - Skips llama-cpp-python build if already functional (unless --rebuild-llama)
@@ -197,6 +197,10 @@ if exist "%PS_DETECT%" del "%PS_DETECT%" >nul 2>&1
 >> "%PS_DETECT%" echo } elseif ($vendor -eq 'amd' -and $amdGpu) {
 >> "%PS_DETECT%" echo     $gpuName = $amdGpu.Name.Trim()
 >> "%PS_DETECT%" echo     $vramMb = [math]::Round($amdGpu.AdapterRAM / 1MB)
+>> "%PS_DETECT%" echo     try {
+>> "%PS_DETECT%" echo         $regVram = (Get-ItemProperty -Path 'HKLM:\SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -Name 'HardwareInformation.qwMemorySize' -ErrorAction SilentlyContinue ^| Select-Object -First 1).'HardwareInformation.qwMemorySize'
+>> "%PS_DETECT%" echo         if ($regVram -gt 0) { $vramMb = [math]::Round($regVram / 1MB) }
+>> "%PS_DETECT%" echo     } catch {}
 >> "%PS_DETECT%" echo }
 >> "%PS_DETECT%" echo Write-Output "DETECTED_VENDOR=$vendor"
 >> "%PS_DETECT%" echo Write-Output "DETECTED_GPU=$gpuName"
@@ -243,14 +247,42 @@ if /i "%GPU_VENDOR%"=="nvidia" if /i "%NVIDIA_CUDA_TAG%"=="auto" (
     set "NVIDIA_CUDA_TAG=cu130"
 )
 
+:: Build hardware-tuned ComfyUI launch flags based on detected vendor, GPU architecture, VRAM, and RAM
 set "EXTRA_COMFY_FLAGS="
 if /i "%GPU_VENDOR%"=="cpu" (
-    set "EXTRA_COMFY_FLAGS=--cpu"
-) else (
-    if %DETECTED_VRAM_MB% GTR 0 (
-        if %DETECTED_VRAM_MB% LEQ 6500 set "EXTRA_COMFY_FLAGS=--lowvram"
-        if %DETECTED_VRAM_MB% GEQ 15500 if %DETECTED_RAM_GB% GEQ 30 set "EXTRA_COMFY_FLAGS=--highvram"
+    set "EXTRA_COMFY_FLAGS=--cpu --mmap-torch-files --fp16-unet --fp32-vae --cache-lru 2 --use-pytorch-cross-attention --preview-method latent2rgb"
+) else if /i "%GPU_VENDOR%"=="amd" (
+    :: RDNA1/RDNA2 (gfx10xx) lacks native FlashAttention on Windows ROCm; use quad/pytorch cross-attention
+    echo %AMD_GPU_ARCH% | findstr /b /i "gfx10" >nul && (
+        set "EXTRA_COMFY_FLAGS=--use-quad-cross-attention --fp16-unet --fp32-vae"
+    ) || (
+        set "EXTRA_COMFY_FLAGS=--use-pytorch-cross-attention --fp16-unet"
     )
+    if %DETECTED_VRAM_MB% GTR 0 (
+        if %DETECTED_VRAM_MB% LEQ 6500 (
+            set "EXTRA_COMFY_FLAGS=!EXTRA_COMFY_FLAGS! --lowvram"
+        ) else if %DETECTED_VRAM_MB% LEQ 10500 (
+            set "EXTRA_COMFY_FLAGS=!EXTRA_COMFY_FLAGS! --reserve-vram 1.0"
+        ) else if %DETECTED_VRAM_MB% GEQ 15500 if %DETECTED_RAM_GB% GEQ 30 (
+            set "EXTRA_COMFY_FLAGS=!EXTRA_COMFY_FLAGS! --highvram"
+        )
+    )
+    if %DETECTED_RAM_GB% LEQ 16 (
+        set "EXTRA_COMFY_FLAGS=!EXTRA_COMFY_FLAGS! --disable-pinned-memory --cache-none"
+    )
+    set "EXTRA_COMFY_FLAGS=!EXTRA_COMFY_FLAGS! --preview-method auto"
+) else if /i "%GPU_VENDOR%"=="nvidia" (
+    if %DETECTED_VRAM_MB% GTR 0 (
+        if %DETECTED_VRAM_MB% LEQ 6500 (
+            set "EXTRA_COMFY_FLAGS=--lowvram"
+        ) else if %DETECTED_VRAM_MB% GEQ 15500 if %DETECTED_RAM_GB% GEQ 30 (
+            set "EXTRA_COMFY_FLAGS=--highvram"
+        )
+    )
+    if %DETECTED_RAM_GB% LEQ 16 (
+        set "EXTRA_COMFY_FLAGS=!EXTRA_COMFY_FLAGS! --disable-pinned-memory"
+    )
+    set "EXTRA_COMFY_FLAGS=!EXTRA_COMFY_FLAGS! --preview-method auto"
 )
 
 echo   - Install Dir: %INSTALL_DIR%
@@ -450,23 +482,31 @@ if not "%RETUNE_LAUNCH%"=="1" goto :skip_run_bat
         echo ^)
         echo.
         echo echo Starting ComfyUI ^(CPU / OpenVINO Mode^)...
-        echo .\python_embeded\python.exe -s ComfyUI\main.py --cpu --mmap-torch-files --fp16-unet --fp32-vae --cache-lru 2 --use-pytorch-cross-attention --enable-manager --preview-method latent2rgb --auto-launch --listen 127.0.0.1 --port 8188 %%*
+        echo .\python_embeded\python.exe -s ComfyUI\main.py --enable-manager %EXTRA_COMFY_FLAGS% --auto-launch --listen 127.0.0.1 --port 8188 %%*
+    ) else if /i "%GPU_VENDOR%"=="amd" (
+        echo.
+        echo :: AMD ROCm / MIOpen tuning for %GPU_NAME% ^(%AMD_GPU_ARCH%^)
+        echo set MIOPEN_FIND_MODE=FAST
+        echo set MIOPEN_LOG_LEVEL=3
+        echo.
+        echo echo Starting ComfyUI ^(!GPU_NAME! - %AMD_GPU_ARCH% / %VRAM_GB%GB VRAM^)...
+        echo .\python_embeded\python.exe -s ComfyUI\main.py --enable-manager %EXTRA_COMFY_FLAGS% --auto-launch --listen 127.0.0.1 --port 8188 %%*
     ) else (
         echo.
-        echo echo Starting ComfyUI ^(!GPU_NAME! - %GPU_VENDOR%^)...
-        echo .\python_embeded\python.exe -s ComfyUI\main.py --enable-manager %EXTRA_COMFY_FLAGS% --preview-method auto --auto-launch --listen 127.0.0.1 --port 8188 %%*
+        echo echo Starting ComfyUI ^(!GPU_NAME! - %GPU_VENDOR% / %VRAM_GB%GB VRAM^)...
+        echo .\python_embeded\python.exe -s ComfyUI\main.py --enable-manager %EXTRA_COMFY_FLAGS% --auto-launch --listen 127.0.0.1 --port 8188 %%*
     )
     echo.
     echo pause
 )
-echo Generated portable launch script: %BASE_DIR%\run.bat
+echo Generated hardware-tuned launch script: %BASE_DIR%\run.bat
 
 :skip_run_bat
 :: Generate update.bat in the root portable folder
 > "%BASE_DIR%\update.bat" (
     echo @echo off
     echo cd /d "%%~dp0"
-    echo call "install_or_update_comfyui.bat" %%*
+    echo call "%~nx0" %%*
 )
 
 :: Create Desktop shortcut pointing to root portable run.bat
