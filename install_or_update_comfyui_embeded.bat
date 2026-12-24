@@ -8,7 +8,7 @@ title ComfyUI Automated Installer ^& Updater (Windows 11 - python_embeded)
 :: Features:
 ::   - Downloads & configures Python 3.12 Embeddable in %~dp0ComfyUI\python_embeded
 ::     (Uses official Python 3.12.10 Windows embeddable zip, the latest official
-::      3.12 Windows binary build on python.org, as 3.12.11–3.12.16 are source-only)
+::      3.12 Windows binary build on python.org, as 3.12.11-3.12.16 are source-only)
 ::   - Bootstraps pip, site-packages, and Python C headers/libs (for C extensions)
 ::   - Installs/updates ComfyUI in %~dp0ComfyUI
 ::   - Auto-detects NVIDIA (with legacy Kepler GPU check), AMD, or CPU-only
@@ -18,14 +18,8 @@ title ComfyUI Automated Installer ^& Updater (Windows 11 - python_embeded)
 ::   - Enforces numpy<=2.3.2 constraint and unified single-pass dependency install
 ::   - Replaces onnxruntime-gpu with CPU onnxruntime automatically in CPU mode
 ::   - Skips llama-cpp-python build if already functional (unless --rebuild-llama)
-::   - Clones/updates ComfyUI + built-in Manager + all 18 custom nodes
+::   - Clones/updates ComfyUI + built-in Manager + custom nodes
 ::   - Generates run.bat, update.bat, and a Windows Desktop shortcut
-::
-:: Directory Layout Created Where You Run This Script:
-::   .\ComfyUI\                  <- ComfyUI core, custom_nodes, and models
-::   .\ComfyUI\python_embeded\   <- Standalone Python 3.12 + PyTorch + packages
-::   .\ComfyUI\run.bat           <- Portable launcher (.\python_embeded\python.exe -s main.py)
-::   .\ComfyUI\update.bat        <- Quick updater shortcut
 ::
 :: Usage:
 ::   install_or_update_comfyui.bat                     (Full auto-detect)
@@ -44,7 +38,6 @@ if "%BASE_DIR:~-1%"=="\" set "BASE_DIR=%BASE_DIR:~0,-1%"
 set "INSTALL_DIR=%BASE_DIR%\ComfyUI"
 set "PY_DIR=%INSTALL_DIR%\python_embeded"
 set "PY_EXE=%PY_DIR%\python.exe"
-:: Python 3.12.16 is source-only; 3.12.10 is the latest official Windows binary/embeddable release
 set "PY_VER=3.12.10"
 
 set "GPU_VENDOR=auto"
@@ -57,11 +50,11 @@ set "RETUNE_LAUNCH=0"
 :parse_args
 if "%~1"=="" goto :args_done
 if /i "%~1"=="--reinstall-torch" (set "REINSTALL_TORCH=1" & shift & goto :parse_args)
-if /i "%~1"=="--rebuild-llama" (set "REBUILD_LLAMA=1" & shift & goto :parse_args)
-if /i "%~1"=="--retune-launch" (set "RETUNE_LAUNCH=1" & shift & goto :parse_args)
-if /i "%~1"=="--gpu" (set "GPU_VENDOR=%~2" & shift & shift & goto :parse_args)
-if /i "%~1"=="--arch" (set "AMD_GPU_ARCH=%~2" & shift & shift & goto :parse_args)
-if /i "%~1"=="--cuda" (set "NVIDIA_CUDA_TAG=%~2" & shift & shift & goto :parse_args)
+if /i "%~1"=="--rebuild-llama"   (set "REBUILD_LLAMA=1"   & shift & goto :parse_args)
+if /i "%~1"=="--retune-launch"   (set "RETUNE_LAUNCH=1"   & shift & goto :parse_args)
+if /i "%~1"=="--gpu"             (set "GPU_VENDOR=%~2"    & shift & shift & goto :parse_args)
+if /i "%~1"=="--arch"            (set "AMD_GPU_ARCH=%~2"  & shift & shift & goto :parse_args)
+if /i "%~1"=="--cuda"            (set "NVIDIA_CUDA_TAG=%~2" & shift & shift & goto :parse_args)
 echo Unknown option: %~1
 exit /b 1
 :args_done
@@ -70,29 +63,34 @@ echo ===========================================================================
 echo  1. Checking Core Tools (Git, CMake, FFmpeg)
 echo ==============================================================================
 
-for /f "tokens=2*" %%A in ('reg query "HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment" /v Path 2^>nul') do set "SYS_PATH=%%B"
-for /f "tokens=2*" %%A in ('reg query "HKCU\Environment" /v Path 2^>nul') do set "USR_PATH=%%B"
-set "PATH=%SYS_PATH%;%USR_PATH%;C:\Program Files\Git\cmd;C:\Program Files\CMake\bin;%PATH%"
+call :refresh_path
 
-where git >nul 2>&1 || (
+where git >nul 2>&1
+if errorlevel 1 (
     echo Installing Git via winget...
     winget install --id Git.Git -e --source winget --accept-package-agreements --accept-source-agreements
 )
 
-where cmake >nul 2>&1 || (
+where cmake >nul 2>&1
+if errorlevel 1 (
     echo Installing CMake via winget...
     winget install --id Kitware.CMake -e --source winget --accept-package-agreements --accept-source-agreements
 )
 
-where ffmpeg >nul 2>&1 || (
+where ffmpeg >nul 2>&1
+if errorlevel 1 (
     echo Installing FFmpeg via winget...
     winget install --id Gyan.FFmpeg -e --source winget --accept-package-agreements --accept-source-agreements
 )
 
-:: Refresh PATH after potential winget installs
-for /f "tokens=2*" %%A in ('reg query "HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment" /v Path 2^>nul') do set "SYS_PATH=%%B"
-for /f "tokens=2*" %%A in ('reg query "HKCU\Environment" /v Path 2^>nul') do set "USR_PATH=%%B"
-set "PATH=%PY_DIR%;%PY_DIR%\Scripts;%SYS_PATH%;%USR_PATH%;C:\Program Files\Git\cmd;C:\Program Files\CMake\bin;%PATH%"
+call :refresh_path
+
+where git >nul 2>&1
+if errorlevel 1 (
+    echo [ERROR] Git is still not available in PATH. Please install Git and re-run.
+    pause
+    exit /b 1
+)
 
 echo ==============================================================================
 echo  2. Profiling Hardware (CPU, RAM, GPU Model, VRAM)
@@ -207,7 +205,6 @@ set "EXTRA_COMFY_FLAGS="
 if /i "%GPU_VENDOR%"=="cpu" (
     set "EXTRA_COMFY_FLAGS=--cpu --mmap-torch-files --fp16-unet --fp32-vae --cache-lru 2 --use-pytorch-cross-attention --preview-method latent2rgb"
 ) else if /i "%GPU_VENDOR%"=="amd" (
-    :: RDNA1/RDNA2 (gfx10xx) lacks native FlashAttention on Windows ROCm; use quad/pytorch cross-attention
     echo %AMD_GPU_ARCH% | findstr /b /i "gfx10" >nul && (
         set "EXTRA_COMFY_FLAGS=--use-quad-cross-attention --fp16-unet --fp32-vae"
     ) || (
@@ -265,19 +262,31 @@ if exist "%INSTALL_DIR%\.git" (
     echo Updating ComfyUI in %INSTALL_DIR%...
     git -C "%INSTALL_DIR%" fetch --depth 1 origin main
     git -C "%INSTALL_DIR%" reset --hard origin/main
+) else if exist "%INSTALL_DIR%" (
+    echo Existing ComfyUI folder found without .git -- initializing git tracking...
+    git -C "%INSTALL_DIR%" init
+    git -C "%INSTALL_DIR%" remote add origin "%COMFY_REPO%"
+    git -C "%INSTALL_DIR%" fetch --depth 1 origin main
+    git -C "%INSTALL_DIR%" reset --hard origin/main
 ) else (
     echo Cloning ComfyUI into %INSTALL_DIR%...
     git clone --depth 1 "%COMFY_REPO%" "%INSTALL_DIR%"
+    if errorlevel 1 (
+        echo [ERROR] Failed to clone ComfyUI repository.
+        pause
+        exit /b 1
+    )
 )
 
 if not exist "%PY_EXE%" (
-    echo Downloading Python %PY_VER% Embeddable ^(latest official 3.12 Windows binary^) into %PY_DIR%...
+    echo Downloading Python %PY_VER% Embeddable into %PY_DIR%...
     if not exist "%PY_DIR%" mkdir "%PY_DIR%"
     set "PY_ZIP=%TEMP%\python-%PY_VER%-embed-amd64.zip"
     set "PY_URL=https://www.python.org/ftp/python/%PY_VER%/python-%PY_VER%-embed-amd64.zip"
     curl -f -L -sS "!PY_URL!" -o "!PY_ZIP!"
     if errorlevel 1 (
-        echo ERROR: Failed to download python-%PY_VER%-embed-amd64.zip.
+        echo [ERROR] Failed to download python-%PY_VER%-embed-amd64.zip.
+        pause
         exit /b 1
     )
     tar -xf "!PY_ZIP!" -C "%PY_DIR%"
@@ -288,13 +297,15 @@ if not exist "%PY_EXE%" (
 
 :: Configure python312._pth to enable site-packages and parent ComfyUI imports (..)
 for %%F in ("%PY_DIR%\python*._pth") do (
-    findstr /x /c:".." "%%~fF" >nul 2>&1 || (
+    findstr /x /c:".." "%%~fF" >nul 2>&1
+    if errorlevel 1 (
         echo Configuring %%~nxF for site-packages and ComfyUI...
-        powershell -NoProfile -Command "$p='%%~fF'; $c=(Get-Content $p) -replace '^#import site','import site'; if ($c -notcontains '..') { $c = @('..') + $c }; Set-Content -Path $p -Value $c"
+        set "PTH_FILE=%%~fF"
+        powershell -NoProfile -Command "$p=$env:PTH_FILE; $c=(Get-Content $p) -replace '^#import site','import site'; if ($c -notcontains '..') { $c = @('..') + $c }; Set-Content -Path $p -Value $c"
     )
 )
 
-:: Install Python C headers & libs (include/ and libs/) from NuGet package so C extensions like llama-cpp-python can compile
+:: Install Python C headers & libs (include/ and libs/) from NuGet package so C extensions can compile
 if not exist "%PY_DIR%\include\Python.h" (
     echo Fetching Python %PY_VER% C headers and libraries for C++ builds...
     set "PY_NUGET=%TEMP%\python.%PY_VER%.nupkg.zip"
@@ -306,7 +317,7 @@ if not exist "%PY_DIR%\include\Python.h" (
         mkdir "!PY_NUGET_DIR!"
         tar -xf "!PY_NUGET!" -C "!PY_NUGET_DIR!" >nul 2>&1
         if exist "!PY_NUGET_DIR!\tools\include" xcopy /E /I /Y /Q "!PY_NUGET_DIR!\tools\include" "%PY_DIR%\include\" >nul
-        if exist "!PY_NUGET_DIR!\tools\libs" xcopy /E /I /Y /Q "!PY_NUGET_DIR!\tools\libs" "%PY_DIR%\libs\" >nul
+        if exist "!PY_NUGET_DIR!\tools\libs"    xcopy /E /I /Y /Q "!PY_NUGET_DIR!\tools\libs"    "%PY_DIR%\libs\" >nul
         rmdir /s /q "!PY_NUGET_DIR!" >nul 2>&1
         del "!PY_NUGET!" >nul 2>&1
     )
@@ -339,7 +350,6 @@ set "ROCM_SUB=stable.repo"
 set "ROCM_DOM=amd.com"
 set "AMD_HOST=https://%ROCM_SUB%.%ROCM_DOM%/rocm"
 set "ROCM_INDEX=%AMD_HOST%/whl-next/"
-set "AMD_TORCH_INDEX=%AMD_HOST%/pytorch/whl-next/"
 set "TORCH_SUB=download"
 set "TORCH_WHL=https://%TORCH_SUB%.pytorch.org/whl"
 
@@ -380,7 +390,9 @@ if "%SKIP_TORCH_INSTALL%"=="0" (
 "%PY_EXE%" -c "import importlib.metadata as m; pkgs=['torch','torchvision','torchaudio']; lines=['numpy<=2.3.2,>=1.26.4']+[f'{p}=={m.version(p)}' for p in pkgs if p in {d.metadata['Name'].lower() for d in m.distributions()}]; open(r'%INSTALL_DIR%\constraints.txt','w').write('\n'.join(lines)+'\n'); print('Locked constraints:', ', '.join(lines))"
 
 "%PY_EXE%" -m pip install --no-warn-script-location --upgrade -r requirements.txt -c "%INSTALL_DIR%\constraints.txt"
-"%PY_EXE%" -m pip install --no-warn-script-location --upgrade -r manager_requirements.txt -c "%INSTALL_DIR%\constraints.txt"
+if exist "manager_requirements.txt" (
+    "%PY_EXE%" -m pip install --no-warn-script-location --upgrade -r manager_requirements.txt -c "%INSTALL_DIR%\constraints.txt"
+)
 
 echo ==============================================================================
 echo  5. Checking llama-cpp-python (Skips build if already installed)
@@ -400,7 +412,7 @@ set "CMAKE_BUILD_PARALLEL_LEVEL=%BUILD_JOBS%"
 set "MAX_JOBS=%BUILD_JOBS%"
 
 if /i "%GPU_VENDOR%"=="nvidia" (
-    set "CUDA_WHEEL_INDEX=%GH_HOST%/JamePeng/llama-cpp-python/releases/expanded_assets/latest"
+    set "CUDA_WHEEL_INDEX=https://jamepeng.github.io/llama-cpp-python/whl/cu124"
     "%PY_EXE%" -m pip install --no-warn-script-location --upgrade --force-reinstall --no-cache-dir llama-cpp-python -c "%INSTALL_DIR%\constraints.txt" --extra-index-url "!CUDA_WHEEL_INDEX!"
     if errorlevel 1 (
         set "CMAKE_ARGS=-DGGML_CUDA=on -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF"
@@ -431,24 +443,43 @@ if /i "%GPU_VENDOR%"=="amd" (
     set "LLM_NODE=%GH_HOST%/lihaoyun6/ComfyUI-llama-cpp_vlm.git"
 )
 
-set "NODES=%GH_HOST%/pixaroma/ComfyUI-Pixaroma.git %GH_HOST%/kijai/ComfyUI-KJNodes.git %GH_HOST%/cubiq/ComfyUI_essentials.git %GH_HOST%/rgthree/rgthree-comfy.git %GH_HOST%/pythongosssss/ComfyUI-Custom-Scripts.git %GH_HOST%/crystian/ComfyUI-Crystools.git %GH_HOST%/yolain/ComfyUI-Easy-Use.git %GH_HOST%/WASasquatch/was-node-suite-comfyui.git %LLM_NODE% %GH_HOST%/city96/ComfyUI-GGUF.git %GH_HOST%/ltdrdata/ComfyUI-Impact-Pack.git %GH_HOST%/ltdrdata/ComfyUI-Impact-Subpack.git %GH_HOST%/Fannovel16/comfyui_controlnet_aux.git %GH_HOST%/cubiq/ComfyUI_IPAdapter_plus.git %GH_HOST%/ssitu/ComfyUI_UltimateSDUpscale.git %GH_HOST%/Kosinkadink/ComfyUI-VideoHelperSuite.git %GH_HOST%/kijai/ComfyUI-WanVideoWrapper.git %GH_HOST%/Fannovel16/ComfyUI-Frame-Interpolation.git"
+set "NODES="
+set "NODES=%NODES% %GH_HOST%/kijai/ComfyUI-KJNodes.git"
+set "NODES=%NODES% %GH_HOST%/rgthree/rgthree-comfy.git"
+set "NODES=%NODES% %GH_HOST%/pythongosssss/ComfyUI-Custom-Scripts.git"
+set "NODES=%NODES% %GH_HOST%/crystian/ComfyUI-Crystools.git"
+set "NODES=%NODES% %GH_HOST%/yolain/ComfyUI-Easy-Use.git"
+set "NODES=%NODES% %LLM_NODE%"
+set "NODES=%NODES% %GH_HOST%/city96/ComfyUI-GGUF.git"
+set "NODES=%NODES% %GH_HOST%/ltdrdata/ComfyUI-Impact-Pack.git"
+set "NODES=%NODES% %GH_HOST%/ltdrdata/ComfyUI-Impact-Subpack.git"
+set "NODES=%NODES% %GH_HOST%/Fannovel16/comfyui_controlnet_aux.git"
+set "NODES=%NODES% %GH_HOST%/cubiq/ComfyUI_IPAdapter_plus.git"
+set "NODES=%NODES% %GH_HOST%/ssitu/ComfyUI_UltimateSDUpscale.git"
+set "NODES=%NODES% %GH_HOST%/Kosinkadink/ComfyUI-VideoHelperSuite.git"
 
-set "REQ_ARGS="
+:: Clone missing nodes from the curated list
 for %%R in (%NODES%) do (
     for %%F in ("%%~nR") do (
-        if exist "%%~F\.git" (
-            echo Updating %%~F...
-            git -C "%%~F" pull --ff-only >nul 2>&1
-        ) else if not exist "%%~F" (
+        if not exist "%%~F" (
             echo Cloning %%~F...
             git clone --depth 1 "%%R"
         )
-        if exist "%%~F\requirements.txt" (
-            if /i "%GPU_VENDOR%"=="cpu" (
-                "%PY_EXE%" -c "p=r'%%~F\requirements.txt'; t=open(p,encoding='utf-8').read().replace('onnxruntime-gpu','onnxruntime'); open(p,'w',encoding='utf-8').write(t)"
-            )
-            set "REQ_ARGS=!REQ_ARGS! -r "%%~F\requirements.txt""
+    )
+)
+
+:: Update all installed git custom nodes and collect requirements in one pass
+set "REQ_ARGS="
+for /d %%D in ("%INSTALL_DIR%\custom_nodes\*") do (
+    if exist "%%~fD\.git" (
+        echo Updating %%~nxD...
+        git -C "%%~fD" pull --ff-only >nul 2>&1
+    )
+    if exist "%%~fD\requirements.txt" (
+        if /i "%GPU_VENDOR%"=="cpu" (
+            "%PY_EXE%" -c "p=r'%%~fD\requirements.txt'; t=open(p,encoding='utf-8').read().replace('onnxruntime-gpu','onnxruntime'); open(p,'w',encoding='utf-8').write(t)"
         )
+        set "REQ_ARGS=!REQ_ARGS! -r "%%~fD\requirements.txt""
     )
 )
 
@@ -457,15 +488,10 @@ if defined REQ_ARGS (
     "%PY_EXE%" -m pip install --no-warn-script-location !REQ_ARGS! -c "%INSTALL_DIR%\constraints.txt"
 )
 
-for %%R in (%NODES%) do (
-    for %%F in ("%%~nR") do (
-        if exist "%%~F\install.py" "%PY_EXE%" "%%~F\install.py"
-    )
-)
-
 for /d %%D in ("%INSTALL_DIR%\custom_nodes\*") do (
-    if exist "%%~fD\.git" (
-        git -C "%%~fD" pull --ff-only >nul 2>&1
+    if exist "%%~fD\install.py" (
+        echo Running install.py for %%~nxD...
+        "%PY_EXE%" "%%~fD\install.py"
     )
 )
 
@@ -517,7 +543,6 @@ if not "%RETUNE_LAUNCH%"=="1" goto :skip_run_bat
         echo ^)
         echo.
         echo echo Starting ComfyUI ^(CPU / OpenVINO Mode^)...
-        echo .\python_embeded\python.exe -s main.py --enable-manager %EXTRA_COMFY_FLAGS% --auto-launch --listen 127.0.0.1 --port 8188 %%*
     ) else if /i "%GPU_VENDOR%"=="amd" (
         echo.
         echo :: AMD ROCm / MIOpen tuning for %GPU_NAME% ^(%AMD_GPU_ARCH%^)
@@ -525,12 +550,11 @@ if not "%RETUNE_LAUNCH%"=="1" goto :skip_run_bat
         echo set MIOPEN_LOG_LEVEL=3
         echo.
         echo echo Starting ComfyUI ^(!GPU_NAME! - %AMD_GPU_ARCH% / %VRAM_GB%GB VRAM^)...
-        echo .\python_embeded\python.exe -s main.py --enable-manager %EXTRA_COMFY_FLAGS% --auto-launch --listen 127.0.0.1 --port 8188 %%*
     ) else (
         echo.
         echo echo Starting ComfyUI ^(!GPU_NAME! - %GPU_VENDOR% / %VRAM_GB%GB VRAM^)...
-        echo .\python_embeded\python.exe -s main.py --enable-manager %EXTRA_COMFY_FLAGS% --auto-launch --listen 127.0.0.1 --port 8188 %%*
     )
+    echo .\python_embeded\python.exe -s main.py --enable-manager %EXTRA_COMFY_FLAGS% --auto-launch --listen 127.0.0.1 --port 8188 %%*
     echo.
     echo pause
 )
@@ -544,12 +568,16 @@ echo Generated hardware-tuned launch script: %INSTALL_DIR%\run.bat
     echo call "%~nx0" %%*
 )
 
+:: Sanitize GPU_NAME for a valid Windows shortcut filename
+set "SAFE_GPU_NAME=%GPU_NAME%"
+for %%C in (/ \ : * ? ^" ^< ^> ^|) do set "SAFE_GPU_NAME=!SAFE_GPU_NAME:%%C=-!"
+
 :: Create Desktop shortcut pointing to ComfyUI\run.bat
 set "VBS_LNK=%TEMP%\make_comfy_lnk.vbs"
 > "%VBS_LNK%" (
     echo Set ws = CreateObject("WScript.Shell"^)
     echo desktop = ws.SpecialFolders("Desktop"^)
-    echo Set s = ws.CreateShortcut(desktop ^& "\ComfyUI (!GPU_NAME!).lnk"^)
+    echo Set s = ws.CreateShortcut(desktop ^& "\ComfyUI (!SAFE_GPU_NAME!).lnk"^)
     echo s.TargetPath = "%INSTALL_DIR%\run.bat"
     echo s.WorkingDirectory = "%INSTALL_DIR%"
     echo s.IconLocation = "shell32.dll,13"
@@ -563,6 +591,13 @@ echo  Setup Complete for !GPU_NAME!!
 echo    - Folder Layout : %INSTALL_DIR%  and  %PY_DIR%
 echo    - Launch Script : %INSTALL_DIR%\run.bat
 echo    - Update Script : %INSTALL_DIR%\update.bat
-echo    - Desktop Icon  : Double-click 'ComfyUI (!GPU_NAME!)' on your Desktop
+echo    - Desktop Icon  : Double-click 'ComfyUI (!SAFE_GPU_NAME!)' on your Desktop
 echo ==============================================================================
 pause
+exit /b 0
+
+:refresh_path
+for /f "tokens=2*" %%A in ('reg query "HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment" /v Path 2^>nul') do set "SYS_PATH=%%B"
+for /f "tokens=2*" %%A in ('reg query "HKCU\Environment" /v Path 2^>nul') do set "USR_PATH=%%B"
+set "PATH=%PY_DIR%;%PY_DIR%\Scripts;%SYS_PATH%;%USR_PATH%;C:\Program Files\Git\cmd;C:\Program Files\CMake\bin;%PATH%"
+exit /b 0
